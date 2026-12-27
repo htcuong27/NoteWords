@@ -38,6 +38,7 @@ import {
   getWordsCacheMeta,
   normalizeWordKey,
 } from '../utils/api';
+import { isD1SyncActive } from '../utils/d1Sync';
 import { subscribeExtensionReviewUpdated } from '../utils/extensionBridge';
 import { parsePartOfSpeech } from '../utils/partOfSpeech';
 import { getTodayDateString, isWordDue } from '../utils/sm2';
@@ -51,10 +52,12 @@ import {
 
 export default function VocabularyListPage({
   apiUrl,
+  syncBackend = 'gas',
   currentLang,
   uiLang = 'vi',
   onOpenSettings,
 }) {
+  const hasBackend = Boolean(apiUrl) || syncBackend === 'd1' || isD1SyncActive();
   const [words, setWords] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState('all'); // 'all' | 'due' | 'overdue' | 'new' | 'learning' | 'mastered' | 'leech'
@@ -92,7 +95,7 @@ export default function VocabularyListPage({
 
   const loadAllWords = useCallback(
     async ({ forceRefresh = false } = {}) => {
-      if (!apiUrl) {
+      if (!hasBackend) {
         setWords([]);
         setError('');
         setLastSyncedAt(null);
@@ -121,7 +124,7 @@ export default function VocabularyListPage({
         setLoading(false);
       }
     },
-    [apiUrl, currentLang]
+    [hasBackend, syncBackend, currentLang]
   );
 
   useEffect(() => {
@@ -130,7 +133,7 @@ export default function VocabularyListPage({
 
   // Fetch leech IDs quietly from server stats
   useEffect(() => {
-    if (!apiUrl) {
+    if (!hasBackend) {
       setLeechWordIds(new Set());
       return;
     }
@@ -147,18 +150,18 @@ export default function VocabularyListPage({
     return () => {
       cancelled = true;
     };
-  }, [apiUrl, currentLang]);
+  }, [hasBackend, syncBackend, currentLang]);
 
   // Sync live updates when user rates a word in the Chrome Extension popup
   useEffect(() => {
-    if (!apiUrl) return;
+    if (!hasBackend) return;
     return subscribeExtensionReviewUpdated(({ id, patch }) => {
       if (!id || !patch) return;
       setWords((prev) =>
         prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
       );
     });
-  }, [apiUrl]);
+  }, [hasBackend]);
 
   const filterCounts = useMemo(() => {
     const today = getTodayDateString();
@@ -414,7 +417,7 @@ export default function VocabularyListPage({
 
   // Keyboard shortcut: press N to open Quick Add Word modal
   useEffect(() => {
-    if (!apiUrl) return;
+    if (!hasBackend) return;
     const onKeyDown = (e) => {
       if (addModalOpen || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key.toLowerCase() !== 'n') return;
@@ -432,7 +435,7 @@ export default function VocabularyListPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [apiUrl, addModalOpen]);
+  }, [hasBackend, addModalOpen]);
 
   // Warn before closing tab if a 5.5s delete undo window is still pending
   useEffect(() => {
@@ -595,7 +598,7 @@ export default function VocabularyListPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {apiUrl && isEnglishSheet && (
+          {hasBackend && isEnglishSheet && (
             <div
               role="group"
               className="inline-flex rounded-xl border border-stone-200 bg-white p-0.5 shadow-2xs"
@@ -629,7 +632,7 @@ export default function VocabularyListPage({
             </div>
           )}
 
-          {apiUrl && (
+          {hasBackend && (
             <>
               <button
                 type="button"
@@ -682,7 +685,7 @@ export default function VocabularyListPage({
               flushPendingDelete();
               loadAllWords({ forceRefresh: true });
             }}
-            disabled={loading || !apiUrl || backfillState?.running}
+            disabled={loading || !hasBackend || backfillState?.running}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs font-medium text-stone-700 shadow-2xs transition-colors hover:border-stone-300 hover:bg-stone-50 hover:text-stone-900 focus-visible:outline-2 focus-visible:outline-blue-700 disabled:opacity-50"
           >
             <RefreshCw
@@ -753,7 +756,7 @@ export default function VocabularyListPage({
       )}
 
       {/* Search, Sort & Filters */}
-      {apiUrl && (
+      {hasBackend && (
         <div className="space-y-2.5">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="relative flex-1 sm:max-w-md">
@@ -856,7 +859,7 @@ export default function VocabularyListPage({
         </div>
       )}
 
-      {apiUrl && isEnglishSheet && showStructure && (
+      {hasBackend && isEnglishSheet && showStructure && (
         <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-stone-200/90 bg-white px-3.5 py-2 text-xs font-medium text-stone-700 shadow-2xs">
           {ROLE_ORDER.map((role) => {
             const style = ROLE_STYLES[role];
@@ -886,7 +889,7 @@ export default function VocabularyListPage({
         </div>
       )}
 
-      {!apiUrl ? (
+      {!hasBackend ? (
         <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center">
           <p className="text-sm font-medium text-stone-700">{t.noApiPrompt}</p>
           <button

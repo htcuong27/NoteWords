@@ -21,6 +21,18 @@ export const STUDY_MODES = {
   PASSAGE: 'passage',
 };
 
+export function supportsSpellingDrill(studyMode) {
+  return studyMode !== STUDY_MODES.PASSAGE;
+}
+
+export function supportsRecallFirst(studyMode, spellingMode) {
+  if (spellingMode === SPELLING_MODES.OFF) return false;
+  return (
+    studyMode === STUDY_MODES.REVERSE ||
+    studyMode === STUDY_MODES.LISTENING
+  );
+}
+
 export function getStudyMode() {
   try {
     const stored = localStorage.getItem(STUDY_MODE_STORAGE_KEY);

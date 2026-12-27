@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   MIN_HIDDEN_HINT_CHARS,
+  SPELLING_MODES,
   STUDY_MODES,
   canRevealLetterHint,
   checkFillAnswer,
@@ -11,6 +12,8 @@ import {
   getRemainingHiddenCount,
   pickNextHintIndex,
   pickRandomBlankIndices,
+  supportsRecallFirst,
+  supportsSpellingDrill,
 } from '../wordFill';
 
 describe('wordFill', () => {
@@ -94,5 +97,31 @@ describe('wordFill', () => {
     // "well-known" (9 fillable chars, hyphen at 4) -> anchors index 0 then index 5
     expect(pickNextHintIndex('well-known', [0, 1, 2, 3, 5, 6, 7, 8, 9], new Set())).toBe(0);
     expect(pickNextHintIndex('well-known', [0, 1, 2, 3, 5, 6, 7, 8, 9], new Set([0]))).toBe(5);
+  });
+
+  it('reports spelling drill compatibility by study mode', () => {
+    expect(supportsSpellingDrill(STUDY_MODES.STANDARD)).toBe(true);
+    expect(supportsSpellingDrill(STUDY_MODES.REVERSE)).toBe(true);
+    expect(supportsSpellingDrill(STUDY_MODES.LISTENING)).toBe(true);
+    expect(supportsSpellingDrill(STUDY_MODES.PASSAGE)).toBe(false);
+  });
+
+  it('reports recall-first compatibility by study and spelling mode', () => {
+    const allSpelling = [
+      SPELLING_MODES.OFF,
+      SPELLING_MODES.FILL,
+      SPELLING_MODES.FULL,
+    ];
+    for (const sm of allSpelling) {
+      expect(supportsRecallFirst(STUDY_MODES.PASSAGE, sm)).toBe(false);
+      expect(supportsRecallFirst(STUDY_MODES.STANDARD, sm)).toBe(false);
+    }
+    for (const mode of Object.values(STUDY_MODES)) {
+      expect(supportsRecallFirst(mode, SPELLING_MODES.OFF)).toBe(false);
+    }
+    expect(supportsRecallFirst(STUDY_MODES.REVERSE, SPELLING_MODES.FILL)).toBe(true);
+    expect(supportsRecallFirst(STUDY_MODES.REVERSE, SPELLING_MODES.FULL)).toBe(true);
+    expect(supportsRecallFirst(STUDY_MODES.LISTENING, SPELLING_MODES.FILL)).toBe(true);
+    expect(supportsRecallFirst(STUDY_MODES.LISTENING, SPELLING_MODES.FULL)).toBe(true);
   });
 });

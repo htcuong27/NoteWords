@@ -12,6 +12,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { getStats, getWords } from '../utils/api';
+import { isD1SyncActive } from '../utils/d1Sync';
 import { getTranslations } from '../utils/i18n';
 import { getPosInfo, parsePartOfSpeech } from '../utils/partOfSpeech';
 import { formatDateYYYYMMDD, getTodayDateString, isWordDue } from '../utils/sm2';
@@ -185,10 +186,12 @@ function getHeatColor(count) {
 
 export default function StatsPage({
   apiUrl,
+  syncBackend = 'gas',
   currentLang,
   uiLang = 'vi',
   onOpenSettings,
 }) {
+  const hasBackend = Boolean(apiUrl) || syncBackend === 'd1' || isD1SyncActive();
   const [words, setWords] = useState([]);
   const [serverStats, setServerStats] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -198,7 +201,7 @@ export default function StatsPage({
 
   const loadAnalytics = useCallback(
     async ({ forceRefresh = false } = {}) => {
-      if (!apiUrl) {
+      if (!hasBackend) {
         setWords([]);
         setServerStats(null);
         return;
@@ -217,7 +220,7 @@ export default function StatsPage({
         setLoading(false);
       }
     },
-    [apiUrl, currentLang]
+    [hasBackend, syncBackend, currentLang]
   );
 
   useEffect(() => {
@@ -286,7 +289,7 @@ export default function StatsPage({
     }
   };
 
-  if (!apiUrl) {
+  if (!hasBackend) {
     return (
       <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center">
         <p className="text-sm font-medium text-stone-700">{t.noApiPrompt}</p>

@@ -55,6 +55,56 @@ fn is_d1_terminal_error(code: &str) -> bool {
     )
 }
 
+fn format_d1_pending_op_id(op_id: i64, entity_id: &str, op_type: &str) -> String {
+    format!(
+        "mac-{}-{}-{}",
+        op_type.trim().to_lowercase(),
+        entity_id.trim(),
+        op_id
+    )
+}
+
+fn d1_skip_pull_since_ms() -> i64 {
+    Utc::now().timestamp_millis() + 86_400_000
+}
+
+fn apply_d1_delta_to_store(
+    store: &LocalStore,
+    lang: &str,
+    prev_cursor: i64,
+    res: &d1_client::D1SyncResponse,
+) -> Result<bool, String> {
+    if prev_cursor <= 0 || res.full_sync {
+        return Ok(false);
+    }
+    let has_changes = !res.upserted.is_empty() || !res.deleted_ids.is_empty();
+    if has_changes {
+        store.apply_delta_for_lang(lang, &res.upserted, &res.deleted_ids)?;
+    }
+    if res.server_time > 0 {
+        if let Ok(mut cfg) = store.get_config() {
+            cfg.d1_sync_cursor = res.server_time;
+            let _ = store.save_config(&cfg);
+        }
+    }
+    Ok(has_changes)
+}
+
+fn apply_d1_inline_delta(
+    app: &AppHandle,
+    store: &LocalStore,
+    lang: &str,
+    prev_cursor: i64,
+    res: &d1_client::D1SyncResponse,
+) -> Result<(), String> {
+    let changed = apply_d1_delta_to_store(store, lang, prev_cursor, res)?;
+    if changed {
+        refresh_tray(app, store, lang);
+        let _ = app.emit("notewords:words-changed", ());
+    }
+    Ok(())
+}
+
 pub(crate) fn refresh_tray(app: &AppHandle, store: &LocalStore, lang: &str) {
     if let Ok(due_words) = store.get_due_count(lang) {
         tray::update_tray_due_badge(app, due_words);
@@ -160,6 +210,11 @@ async fn pull_cloud_profile_into_state(
             && p.sync_backend != config.sync_backend
         {
             config.sync_backend = p.sync_backend;
+            if config.sync_backend == "d1" {
+                config.d1_sync_cursor = 0;
+            } else {
+                config.last_sync_server_time = String::new();
+            }
             config_changed = true;
         }
     }
@@ -236,6 +291,15 @@ pub fn save_config(
     normalized.launch_at_login = system::is_launch_at_login_enabled();
 
     let prev_config = services.store.get_config().ok();
+    if let Some(ref prev) = prev_config {
+        if prev.sync_backend != normalized.sync_backend {
+            if normalized.sync_backend == "d1" {
+                normalized.d1_sync_cursor = 0;
+            } else {
+                normalized.last_sync_server_time = String::new();
+            }
+        }
+    }
     services.store.save_config(&normalized)?;
     refresh_tray(&app, &services.store, &normalized.lang);
 
@@ -391,6 +455,22 @@ pub async fn add_word(
 
         if has_cloud {
             if let Some(sess) = session {
+                if bg_use_d1
+                    && bg_input.meaning.trim().is_empty()
+                    && bg_lang.eq_ignore_ascii_case("English")
+                {
+                    let translated = gas_client::translate_en_to_vi(&bg_http, &cleaned_word).await;
+                    if !translated.is_empty() {
+                        bg_input.meaning = translated.clone();
+                        if bg_store
+                            .update_word_enrichment(&local_id, None, Some(&translated))
+                            .unwrap_or(false)
+                        {
+                            let _ = bg_app.emit("notewords:words-changed", ());
+                        }
+                    }
+                }
+
                 let _sync_guard = bg_sync_lock.lock().await;
                 if let Some(op_id) = pending_op_id {
                     // If `sync_with_cloud` already flushed this ADD_WORD while we waited, skip.
@@ -401,8 +481,8 @@ pub async fn add_word(
 
                 if bg_use_d1 {
                     let client_op_id = pending_op_id
-                        .map(|id| id.to_string())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                        .map(|id| format_d1_pending_op_id(id, &local_id, "ADD_WORD"))
+                        .unwrap_or_else(|| format!("mac-add_word-{local_id}"));
                     let op = d1_client::D1SyncOp {
                         client_op_id,
                         op_type: "ADD".to_string(),
@@ -416,10 +496,15 @@ pub async fn add_word(
                             "partOfSpeech": bg_input.part_of_speech.trim(),
                         }),
                     };
-                    let since = bg_store
+                    let fresh_cursor = bg_store
                         .get_config()
                         .map(|c| c.d1_sync_cursor)
                         .unwrap_or(0);
+                    let since = if fresh_cursor > 0 {
+                        fresh_cursor
+                    } else {
+                        d1_skip_pull_since_ms()
+                    };
                     let today = sm2::get_today_date_string();
                     match d1_client::sync_delta(
                         &bg_http,
@@ -449,15 +534,16 @@ pub async fn add_word(
                                         if let Some(op_id) = pending_op_id {
                                             let _ = bg_store.remove_pending_op(op_id);
                                         }
-                                        if res.server_time > 0 {
-                                            if let Ok(mut cfg) = bg_store.get_config() {
-                                                cfg.d1_sync_cursor = res.server_time;
-                                                let _ = bg_store.save_config(&cfg);
-                                            }
-                                        }
                                         refresh_tray(&bg_app, &bg_store, &bg_lang);
                                         let _ = bg_app.emit("notewords:words-changed", ());
                                     }
+                                    let _ = apply_d1_inline_delta(
+                                        &bg_app,
+                                        &bg_store,
+                                        &bg_lang,
+                                        fresh_cursor,
+                                        &res,
+                                    );
                                     return;
                                 } else if is_d1_terminal_error(&first.code) {
                                     if let Some(op_id) = pending_op_id {
@@ -571,6 +657,16 @@ pub async fn edit_word(
                 );
             } else {
                 let _sync_guard = services.sync_lock.lock().await;
+                let fresh_cursor = services
+                    .store
+                    .get_config()
+                    .map(|c| c.d1_sync_cursor)
+                    .unwrap_or(0);
+                let since = if fresh_cursor > 0 {
+                    fresh_cursor
+                } else {
+                    d1_skip_pull_since_ms()
+                };
                 let mut p = serde_json::to_value(&input).unwrap_or_default();
                 if let Some(obj) = p.as_object_mut() {
                     obj.retain(|_, v| !v.is_null());
@@ -585,7 +681,7 @@ pub async fn edit_word(
                     &services.http,
                     &sess,
                     &lang,
-                    config.d1_sync_cursor,
+                    since,
                     &today,
                     &config.sm2_speed,
                     &[op],
@@ -595,16 +691,25 @@ pub async fn edit_word(
                     Ok(res) => {
                         if let Some(first) = res.results.first() {
                             if first.ok {
-                                if res.server_time > 0 {
-                                    let mut cfg = services.store.get_config()?;
-                                    cfg.d1_sync_cursor = res.server_time;
-                                    let _ = services.store.save_config(&cfg);
-                                }
                                 if let Some(ref remote) = first.word {
                                     services.store.upsert_word(&lang, remote)?;
+                                    let _ = apply_d1_inline_delta(
+                                        &app,
+                                        &services.store,
+                                        &lang,
+                                        fresh_cursor,
+                                        &res,
+                                    );
                                     refresh_tray(&app, &services.store, &lang);
                                     return Ok(remote.clone());
                                 }
+                                let _ = apply_d1_inline_delta(
+                                    &app,
+                                    &services.store,
+                                    &lang,
+                                    fresh_cursor,
+                                    &res,
+                                );
                             } else if !is_d1_terminal_error(&first.code) {
                                 let payload = serde_json::json!({ "lang": lang, "input": input });
                                 let _ = services.store.enqueue_pending_op(
@@ -690,6 +795,16 @@ pub async fn delete_word(
                 );
             } else {
                 let _sync_guard = services.sync_lock.lock().await;
+                let fresh_cursor = services
+                    .store
+                    .get_config()
+                    .map(|c| c.d1_sync_cursor)
+                    .unwrap_or(0);
+                let since = if fresh_cursor > 0 {
+                    fresh_cursor
+                } else {
+                    d1_skip_pull_since_ms()
+                };
                 let op = d1_client::D1SyncOp {
                     client_op_id: uuid::Uuid::new_v4().to_string(),
                     op_type: "DELETE".to_string(),
@@ -700,7 +815,7 @@ pub async fn delete_word(
                     &services.http,
                     &sess,
                     &target_lang,
-                    config.d1_sync_cursor,
+                    since,
                     &today,
                     &config.sm2_speed,
                     &[op],
@@ -710,11 +825,13 @@ pub async fn delete_word(
                     Ok(res) => {
                         if let Some(first) = res.results.first() {
                             if first.ok {
-                                if res.server_time > 0 {
-                                    let mut cfg = services.store.get_config()?;
-                                    cfg.d1_sync_cursor = res.server_time;
-                                    let _ = services.store.save_config(&cfg);
-                                }
+                                let _ = apply_d1_inline_delta(
+                                    &app,
+                                    &services.store,
+                                    &target_lang,
+                                    fresh_cursor,
+                                    &res,
+                                );
                             } else if !is_d1_terminal_error(&first.code) {
                                 let payload =
                                     serde_json::json!({ "lang": target_lang, "id": id });
@@ -811,6 +928,16 @@ pub async fn review_word(
                 );
             } else {
                 let _sync_guard = services.sync_lock.lock().await;
+                let fresh_cursor = services
+                    .store
+                    .get_config()
+                    .map(|c| c.d1_sync_cursor)
+                    .unwrap_or(0);
+                let since = if fresh_cursor > 0 {
+                    fresh_cursor
+                } else {
+                    d1_skip_pull_since_ms()
+                };
                 let today = sm2::get_today_date_string();
                 let op = d1_client::D1SyncOp {
                     client_op_id: uuid::Uuid::new_v4().to_string(),
@@ -831,7 +958,7 @@ pub async fn review_word(
                     &services.http,
                     &sess,
                     &lang,
-                    config.d1_sync_cursor,
+                    since,
                     &today,
                     &config.sm2_speed,
                     &[op],
@@ -845,11 +972,13 @@ pub async fn review_word(
                                     services.store.upsert_word(&lang, remote)?;
                                     word = remote.clone();
                                 }
-                                if res.server_time > 0 {
-                                    let mut cfg = services.store.get_config()?;
-                                    cfg.d1_sync_cursor = res.server_time;
-                                    let _ = services.store.save_config(&cfg);
-                                }
+                                let _ = apply_d1_inline_delta(
+                                    &app,
+                                    &services.store,
+                                    &lang,
+                                    fresh_cursor,
+                                    &res,
+                                );
                                 synced_to_cloud = true;
                             } else if !is_d1_terminal_error(&first.code) {
                                 let payload = serde_json::json!({
@@ -1026,6 +1155,16 @@ pub async fn review_words_batch(
         if !ready.is_empty() {
             let _sync_guard = services.sync_lock.lock().await;
             if use_d1 {
+                let fresh_cursor = services
+                    .store
+                    .get_config()
+                    .map(|c| c.d1_sync_cursor)
+                    .unwrap_or(0);
+                let since = if fresh_cursor > 0 {
+                    fresh_cursor
+                } else {
+                    d1_skip_pull_since_ms()
+                };
                 let mut ops: Vec<d1_client::D1SyncOp> = Vec::with_capacity(ready.len());
                 let mut by_op_id: HashMap<String, (Word, crate::models::Sm2Result, i32)> =
                     HashMap::new();
@@ -1053,7 +1192,7 @@ pub async fn review_words_batch(
                     &services.http,
                     &sess,
                     &lang,
-                    config.d1_sync_cursor,
+                    since,
                     &today,
                     &config.sm2_speed,
                     &ops,
@@ -1105,11 +1244,13 @@ pub async fn review_words_batch(
                             }
                         }
                         if !any_failed {
-                            if res.server_time > 0 {
-                                let mut cfg = services.store.get_config()?;
-                                cfg.d1_sync_cursor = res.server_time;
-                                let _ = services.store.save_config(&cfg);
-                            }
+                            let _ = apply_d1_inline_delta(
+                                &app,
+                                &services.store,
+                                &lang,
+                                fresh_cursor,
+                                &res,
+                            );
                             synced_to_cloud = pending_count == 0;
                         }
                     }
@@ -1462,13 +1603,14 @@ pub async fn run_sync_with_d1(
         if op_lang != lang {
             continue;
         }
+        let client_op_id = format_d1_pending_op_id(op.id, &op.entity_id, &op.op_type);
         let mapped = match op.op_type.as_str() {
             "ADD_WORD" => serde_json::from_value::<AddWordInput>(
                 parsed.get("input").cloned().unwrap_or_default(),
             )
             .ok()
             .map(|input| d1_client::D1SyncOp {
-                client_op_id: op.id.to_string(),
+                client_op_id,
                 op_type: "ADD".to_string(),
                 payload: serde_json::json!({
                     "id": parsed.get("localId").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1490,7 +1632,7 @@ pub async fn run_sync_with_d1(
                     obj.retain(|_, v| !v.is_null());
                 }
                 d1_client::D1SyncOp {
-                    client_op_id: op.id.to_string(),
+                    client_op_id,
                     op_type: "EDIT".to_string(),
                     payload: p,
                 }
@@ -1499,7 +1641,7 @@ pub async fn run_sync_with_d1(
                 .get("id")
                 .and_then(|v| v.as_str())
                 .map(|raw_id| d1_client::D1SyncOp {
-                    client_op_id: op.id.to_string(),
+                    client_op_id,
                     op_type: "DELETE".to_string(),
                     payload: serde_json::json!({ "id": raw_id }),
                 }),
@@ -1511,7 +1653,7 @@ pub async fn run_sync_with_d1(
                 )
                 .ok()
                 .map(|sm2_res| d1_client::D1SyncOp {
-                    client_op_id: op.id.to_string(),
+                    client_op_id,
                     op_type: "REVIEW".to_string(),
                     payload: serde_json::json!({
                         "id": raw_id,
@@ -1544,7 +1686,11 @@ pub async fn run_sync_with_d1(
 
     for (idx, chunk) in chunks.iter().enumerate() {
         let is_last = idx + 1 == chunks.len();
-        let since_ms = if is_last { config.d1_sync_cursor } else { 0 };
+        let since_ms = if is_last {
+            config.d1_sync_cursor
+        } else {
+            d1_skip_pull_since_ms()
+        };
         let res = d1_client::sync_delta(
             &services.http,
             &session,
@@ -1557,11 +1703,12 @@ pub async fn run_sync_with_d1(
         .await?;
 
         for item in res.results {
-            let Ok(op_id) = item.client_op_id.parse::<i64>() else {
+            let Some(orig) = op_by_id.get(&item.client_op_id) else {
                 continue;
             };
+            let op_id = orig.id;
             if item.ok {
-                if let (Some(saved), Some(orig)) = (item.word, op_by_id.get(&item.client_op_id)) {
+                if let Some(saved) = item.word {
                     if orig.op_type == "ADD_WORD" {
                         if let Ok(parsed) =
                             serde_json::from_str::<serde_json::Value>(&orig.payload_json)
@@ -2840,5 +2987,58 @@ mod tests {
         assert!(!is_d1_terminal_error("LOCK_TIMEOUT"));
         assert!(!is_d1_terminal_error("INTERNAL_ERROR"));
         assert!(!is_d1_terminal_error(""));
+    }
+
+    #[test]
+    fn formats_stable_unique_d1_pending_op_ids() {
+        let a = format_d1_pending_op_id(7, "uuid-111", "ADD_WORD");
+        let a_retry = format_d1_pending_op_id(7, "uuid-111", "ADD_WORD");
+        let b = format_d1_pending_op_id(7, "uuid-222", "ADD_WORD");
+        assert_eq!(a, a_retry);
+        assert_ne!(a, b);
+        assert!(a.starts_with("mac-add_word-uuid-111-7"));
+    }
+
+    #[test]
+    fn apply_d1_delta_to_store_preserves_zero_cursor_and_applies_incremental() {
+        let tmp = std::env::temp_dir().join(format!("nw_d1_delta_{}.db", uuid::Uuid::new_v4()));
+        let store = LocalStore::open(tmp.clone()).unwrap();
+
+        let word = Word {
+            id: "remote-1".into(),
+            word: "lucid".into(),
+            meaning: "rõ ràng".into(),
+            context: String::new(),
+            source_url: "web".into(),
+            created_at: "2026-12-27T00:00:00Z".into(),
+            repetition: 0,
+            interval: 0,
+            ease_factor: 2.5,
+            next_review_date: "2026-12-27".into(),
+            last_reviewed_at: String::new(),
+            phonetic: String::new(),
+            owner_email: String::new(),
+            part_of_speech: String::new(),
+        };
+
+        let delta_res = d1_client::D1SyncResponse {
+            results: vec![],
+            upserted: vec![word],
+            deleted_ids: vec![],
+            server_time: 1_700_000_123_456,
+            full_sync: false,
+        };
+
+        // When prev_cursor == 0, do not apply partial delta or advance cursor
+        assert!(!apply_d1_delta_to_store(&store, "English", 0, &delta_res).unwrap());
+        assert_eq!(store.get_config().unwrap().d1_sync_cursor, 0);
+        assert!(store.list_words("English", false, None).unwrap().is_empty());
+
+        // When prev_cursor > 0 and incremental, apply upserted word and advance cursor
+        assert!(apply_d1_delta_to_store(&store, "English", 1000, &delta_res).unwrap());
+        assert_eq!(store.get_config().unwrap().d1_sync_cursor, 1_700_000_123_456);
+        assert_eq!(store.list_words("English", false, None).unwrap().len(), 1);
+
+        let _ = std::fs::remove_file(tmp);
     }
 }

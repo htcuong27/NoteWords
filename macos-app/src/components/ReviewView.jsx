@@ -531,28 +531,32 @@ export default function ReviewView({
               {t.recallFirstLabel}
             </button>
           )}
-          <span className="font-medium text-stone-500">{t.spellingLabel}</span>
-          <div className="inline-flex rounded-xl border border-stone-200 bg-white p-0.5 font-semibold shadow-2xs">
-            {[
-              ['off', t.spellingOff],
-              ['fill', t.spellingFill],
-              ['full', t.spellingFull],
-            ].map(([mode, label]) => (
-              <button
-                key={mode}
-                type="button"
-                aria-pressed={spellingMode === mode}
-                onClick={() => onChangeSpellingMode(mode)}
-                className={`cursor-pointer rounded-lg px-2.5 py-1 transition-colors ${
-                  spellingMode === mode
-                    ? 'bg-stone-900 text-white'
-                    : 'text-stone-600 hover:text-stone-900'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          {studyMode === 'flashcard' && (
+            <>
+              <span className="font-medium text-stone-500">{t.spellingLabel}</span>
+              <div className="inline-flex rounded-xl border border-stone-200 bg-white p-0.5 font-semibold shadow-2xs">
+                {[
+                  ['off', t.spellingOff],
+                  ['fill', t.spellingFill],
+                  ['full', t.spellingFull],
+                ].map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={spellingMode === mode}
+                    onClick={() => onChangeSpellingMode(mode)}
+                    className={`cursor-pointer rounded-lg px-2.5 py-1 transition-colors ${
+                      spellingMode === mode
+                        ? 'bg-stone-900 text-white'
+                        : 'text-stone-600 hover:text-stone-900'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
         </div>
       </div>
 

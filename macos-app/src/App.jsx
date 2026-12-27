@@ -127,7 +127,7 @@ export default function App() {
     try {
       const res = localOnly === true ? null : await api.syncWithCloud();
       await reloadLocalData();
-      if (res?.source === 'cloud') {
+      if (res?.source === 'cloud' || res?.source === 'd1') {
         const toasts = getT(uiLang).toasts;
         showToast(toasts.syncSuccess(res.words.length, res.pushedOps));
       } else {

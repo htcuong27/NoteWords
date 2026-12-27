@@ -53,6 +53,7 @@ const MISS_TTL_SECS: i64 = 12 * 60 * 60;
 pub struct PendingOp {
     pub id: i64,
     pub op_type: String,
+    pub entity_id: String,
     pub payload_json: String,
 }
 
@@ -1060,14 +1061,15 @@ impl LocalStore {
     pub fn list_pending_ops(&self) -> Result<Vec<PendingOp>, String> {
         let conn = self.conn.lock().map_err(|_| "DB mutex poisoned".to_string())?;
         let mut stmt = conn
-            .prepare("SELECT id, op_type, payload_json FROM pending_ops ORDER BY id ASC")
+            .prepare("SELECT id, op_type, entity_id, payload_json FROM pending_ops ORDER BY id ASC")
             .map_err(|e| format!("SQLite list_pending_ops failed: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(PendingOp {
                     id: r.get(0)?,
                     op_type: r.get(1)?,
-                    payload_json: r.get(2)?,
+                    entity_id: r.get(2)?,
+                    payload_json: r.get(3)?,
                 })
             })
             .map_err(|e| format!("SQLite query pending_ops failed: {e}"))?;

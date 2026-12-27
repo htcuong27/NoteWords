@@ -1240,7 +1240,6 @@ export async function batchAddWords({
   url,
   onProgress,
 } = {}) {
-  const baseUrl = requireApiUrl(url);
   const validItems = (Array.isArray(items) ? items : [])
     .map((item) => ({
       word: cleanWordText(item?.word),
@@ -1260,6 +1259,8 @@ export async function batchAddWords({
     const mig = await migrateGasWordsToD1({ words: validItems, lang, onProgress });
     return { addedWords: mig.addedWords, failedCount: mig.failedCount, usedBatch: true };
   }
+
+  const baseUrl = requireApiUrl(url);
 
   const cacheKey = buildCacheKey(baseUrl, lang);
   const addedWords = [];

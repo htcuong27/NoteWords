@@ -55,6 +55,7 @@ import {
   setRecallFirst as saveRecallFirst,
   setSpellingMode as saveSpellingMode,
   setStudyMode as saveStudyMode,
+  supportsRecallFirst,
 } from '../utils/wordFill';
 
 function parseHashFilter() {
@@ -265,7 +266,7 @@ export default function ReviewPage({
         setLoading(false);
       }
     },
-    [hasBackend, currentLang, dueOnly, specialFilter, resetCardPractice, syncExtensionDueWords, flushOutboxNow]
+    [hasBackend, syncBackend, currentLang, dueOnly, specialFilter, resetCardPractice, syncExtensionDueWords, flushOutboxNow]
   );
 
   useEffect(() => {
@@ -503,12 +504,18 @@ export default function ReviewPage({
     setStage('rate');
   }, [currentCard]);
 
-  const handleChangeStudyMode = useCallback((nextMode) => {
-    const saved = saveStudyMode(nextMode);
-    setStudyModeState(saved);
-    setWrapUpWords(null);
-    setSentenceProdCard(null);
-  }, []);
+  const handleChangeStudyMode = useCallback(
+    (nextMode) => {
+      const saved = saveStudyMode(nextMode);
+      setStudyModeState(saved);
+      setWrapUpWords(null);
+      setSentenceProdCard(null);
+      if (stage === 'practice' && !practicePassed) {
+        setStage('front');
+      }
+    },
+    [stage, practicePassed]
+  );
 
   const handleChangeRecallFirst = useCallback((enabled) => {
     const saved = saveRecallFirst(enabled);
@@ -711,8 +718,7 @@ export default function ReviewPage({
   useEffect(() => {
     if (
       !recallFirst ||
-      !spellingEnabled ||
-      studyMode === STUDY_MODES.PASSAGE ||
+      !supportsRecallFirst(studyMode, spellingMode) ||
       stage !== 'front' ||
       !currentCard ||
       practicePassed ||
@@ -724,7 +730,7 @@ export default function ReviewPage({
     startPractice();
   }, [
     recallFirst,
-    spellingEnabled,
+    spellingMode,
     studyMode,
     stage,
     currentCard,

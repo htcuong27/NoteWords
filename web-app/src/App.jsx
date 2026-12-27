@@ -509,7 +509,7 @@ export default function App() {
 
   // Keep local words cache in sync when Chrome Extension pushes EXT_REVIEW_UPDATED
   useEffect(() => {
-    if (!apiUrl) return;
+    if (!apiUrl && syncBackend !== 'd1') return;
     return subscribeExtensionReviewUpdated(({ id, patch, sheetLang }) => {
       if (!id || !patch) return;
       patchCachedWord({
@@ -519,7 +519,7 @@ export default function App() {
         url: apiUrl,
       });
     });
-  }, [apiUrl, currentLang]);
+  }, [apiUrl, syncBackend, currentLang]);
 
   return (
     <LazyMotion features={domAnimation} strict>
@@ -620,6 +620,7 @@ export default function App() {
                       {activePage === 'list' && (
                         <VocabularyListPage
                           apiUrl={apiUrl}
+                          syncBackend={syncBackend}
                           currentLang={currentLang}
                           uiLang={uiLang}
                           onOpenSettings={() => handleNavigate('settings')}
@@ -629,6 +630,7 @@ export default function App() {
                       {activePage === 'stats' && (
                         <StatsPage
                           apiUrl={apiUrl}
+                          syncBackend={syncBackend}
                           currentLang={currentLang}
                           uiLang={uiLang}
                           onOpenSettings={() => handleNavigate('settings')}

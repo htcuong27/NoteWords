@@ -8,7 +8,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { formatCacheAge } from '../../utils/i18n';
-import { SPELLING_MODES, STUDY_MODES } from '../../utils/wordFill';
+import {
+  SPELLING_MODES,
+  STUDY_MODES,
+  supportsRecallFirst,
+  supportsSpellingDrill,
+} from '../../utils/wordFill';
 
 export default function ReviewToolbar({
   t,
@@ -155,7 +160,12 @@ export default function ReviewToolbar({
   const activeSpellingLabel =
     spellingModeOptions.find((opt) => opt.value === spellingMode)?.label ||
     t.spellingModeOff;
-  const recallActive = spellingEnabled && recallFirst;
+  const showSpellingSection =
+    Boolean(onChangeSpellingMode) && supportsSpellingDrill(studyMode);
+  const showRecallSection =
+    Boolean(onChangeRecallFirst) &&
+    supportsRecallFirst(studyMode, spellingMode);
+  const recallActive = showRecallSection && recallFirst;
 
   return (
     <div className="space-y-3">
@@ -260,12 +270,12 @@ export default function ReviewToolbar({
               />
               <span className="flex items-center gap-1.5 whitespace-nowrap">
                 {onChangeStudyMode && <span>{activeStudyLabel}</span>}
-                {onChangeStudyMode && onChangeSpellingMode && (
+                {onChangeStudyMode && showSpellingSection && (
                   <span className="text-stone-400 dark:text-stone-500" aria-hidden="true">
                     ·
                   </span>
                 )}
-                {onChangeSpellingMode && (
+                {showSpellingSection && (
                   <span
                     className={
                       spellingEnabled
@@ -384,7 +394,7 @@ export default function ReviewToolbar({
                     )}
 
                     {/* Spelling Mode segmented row */}
-                    {onChangeSpellingMode && (
+                    {showSpellingSection && (
                       <div className="space-y-2 border-t border-stone-200/80 pt-3.5 dark:border-stone-700/80">
                         <span className="block text-xs font-semibold text-stone-600 dark:text-stone-300">
                           {t.spellingSectionLabel}
@@ -418,16 +428,15 @@ export default function ReviewToolbar({
                     )}
 
                     {/* Recall-First switch row */}
-                    {onChangeRecallFirst && (
+                    {showRecallSection && (
                       <div className="border-t border-stone-200/80 pt-3.5 dark:border-stone-700/80">
                         <button
                           type="button"
                           role="switch"
                           aria-checked={recallActive}
-                          disabled={!spellingEnabled}
                           onClick={() => onChangeRecallFirst(!recallFirst)}
                           title={t.recallFirstTitle}
-                          className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-3 rounded-xl px-1 text-left transition-opacity disabled:cursor-not-allowed disabled:opacity-55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+                          className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-3 rounded-xl px-1 text-left transition-opacity focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
                         >
                           <div className="min-w-0">
                             <span className="flex items-center gap-1.5 text-xs font-semibold text-stone-900 dark:text-stone-100">
@@ -438,9 +447,7 @@ export default function ReviewToolbar({
                               {t.recallFirstLabel}
                             </span>
                             <span className="mt-0.5 block text-[11px] leading-snug text-stone-600 dark:text-stone-400">
-                              {spellingEnabled
-                                ? t.recallFirstSectionDesc
-                                : t.recallFirstNeedsSpellingHint}
+                              {t.recallFirstSectionDesc}
                             </span>
                           </div>
                           <span
