@@ -69,7 +69,7 @@ export default function LootCard({
     }
   };
 
-  const handleRelatedClick = async (payload, key) => {
+  const handleEchoQuickSave = async (payload, key) => {
     if (!onQuickSaveRelated || addingTermKey) return;
     setAddingTermKey(key);
     try {
@@ -89,27 +89,58 @@ export default function LootCard({
   const isSaved = item.status === 'saved' && !item.duplicate;
   const isDuplicate = item.status === 'duplicate' || Boolean(item.duplicate);
   const isError = item.status === 'error';
+  const isUnsaved = !isSaved && !isDuplicate && !isError;
   const isLoadingMeta = item.status === 'loading' || item.status === 'saving';
   const canSaveToDb = !isSaved && !isDuplicate && !savingDb && item.status !== 'saving';
 
+  const cardSurfaceClass = isError
+    ? 'border-rose-300 bg-rose-50/70'
+    : isUnsaved
+      ? 'border-amber-300/90 bg-amber-50/75 hover:border-amber-400/90'
+      : 'border-zinc-200/80 bg-white hover:border-zinc-300';
+
+  const dividerClass = isError
+    ? 'border-rose-200/80'
+    : isUnsaved
+      ? 'border-amber-200/75'
+      : 'border-zinc-100';
+
+  const mutedTextClass = isError
+    ? 'text-rose-800/80'
+    : isUnsaved
+      ? 'text-amber-950/65'
+      : 'text-zinc-500';
+
+  const contextTextClass = isError
+    ? 'text-rose-900/80'
+    : isUnsaved
+      ? 'text-amber-950/75'
+      : 'text-zinc-600';
+
+  const iconBtnClass = isUnsaved
+    ? 'border-amber-200/90 bg-white/90 text-amber-900 hover:border-amber-300 hover:bg-white'
+    : isError
+      ? 'border-rose-200/90 bg-white/90 text-rose-800 hover:border-rose-300 hover:bg-white'
+      : 'border-zinc-200/90 bg-zinc-50 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100';
+
   return (
     <article
-      className={`nw-loot-in rounded-xl border bg-white p-3 shadow-2xs transition-colors ${
-        isError
-          ? 'border-rose-300 bg-rose-50/20'
-          : isDuplicate
-            ? 'border-amber-200/90'
-            : 'border-stone-200/90 hover:border-stone-300'
-      }`}
+      className={`nw-loot-in rounded-xl border p-3 transition-colors duration-150 ${cardSurfaceClass}`}
     >
-      <div className="flex items-start justify-between gap-2">
+      <div className="flex items-start justify-between gap-2.5">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <h3 className="nw-headword text-base font-bold leading-tight text-stone-900 break-words">
+            <h3 className="break-words text-[15px] font-semibold leading-snug tracking-[-0.015em] text-zinc-900">
               {item.word}
             </h3>
             {item.partOfSpeech && (
-              <span className="rounded-md bg-blue-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-800">
+              <span
+                className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                  isUnsaved
+                    ? 'bg-white/80 text-amber-900 ring-1 ring-amber-200/90'
+                    : 'bg-zinc-100 text-zinc-600'
+                }`}
+              >
                 {item.partOfSpeech.split(/[,;/|]+/)[0].trim()}
               </span>
             )}
@@ -117,7 +148,7 @@ export default function LootCard({
 
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
             {item.phonetic && (
-              <span className="font-mono text-[11px] text-stone-500">
+              <span className={`font-mono text-[11px] ${mutedTextClass}`}>
                 {item.phonetic}
               </span>
             )}
@@ -126,7 +157,7 @@ export default function LootCard({
                 type="button"
                 onClick={() => onJumpToVideoTime?.(item.timestampSec)}
                 title={t.jumpToTime(formatTimestamp(item.timestampSec))}
-                className="nw-tabular inline-flex cursor-pointer items-center gap-1 rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-700 hover:bg-rose-100"
+                className="nw-tabular inline-flex cursor-pointer items-center gap-1 rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 ring-1 ring-rose-200/80 transition-colors hover:bg-rose-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-rose-600"
               >
                 <Play className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
                 {formatTimestamp(item.timestampSec)}
@@ -135,30 +166,34 @@ export default function LootCard({
 
             {/* Status badges */}
             {isLoadingMeta && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600">
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100/90 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
                 <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
                 {item.status === 'saving' ? t.savingDbBtn : t.loadingBadge}
               </span>
             )}
             {isSaved && item.queued && (
-              <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
                 {t.queuedBadge}
               </span>
             )}
             {isSaved && !item.queued && (
-              <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+              <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200/80">
                 <Check className="h-2.5 w-2.5" aria-hidden="true" />
                 {t.savedDbBadge}
               </span>
             )}
             {isDuplicate && !item.queued && (
-              <span className="rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 ring-1 ring-amber-200">
+              <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-medium text-zinc-600 ring-1 ring-zinc-200/80">
                 {t.duplicateDbBadge}
               </span>
             )}
-            {!isLoadingMeta && !isSaved && !isDuplicate && !isError && (
-              <span className="rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600">
-                {t.draftBadge}
+            {!isLoadingMeta && isUnsaved && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-200/75 px-2 py-0.5 text-[10px] font-semibold text-amber-950">
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-600"
+                  aria-hidden="true"
+                />
+                {t.unsavedWordBadge}
               </span>
             )}
           </div>
@@ -171,16 +206,16 @@ export default function LootCard({
               type="button"
               onClick={handleSaveClick}
               disabled={savingDb}
-              className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-[10px] font-bold text-white transition-colors disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-blue-700 ${
+              className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold text-white transition-colors duration-150 disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 ${
                 isError
-                  ? 'bg-rose-600 hover:bg-rose-700'
-                  : 'bg-blue-700 hover:bg-blue-800'
+                  ? 'bg-rose-600 hover:bg-rose-700 focus-visible:outline-rose-600'
+                  : 'bg-blue-700 hover:bg-blue-800 focus-visible:outline-blue-700'
               }`}
             >
               {savingDb ? (
-                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               ) : (
-                <Database className="h-3 w-3" aria-hidden="true" />
+                <Database className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               <span>
                 {savingDb
@@ -197,7 +232,9 @@ export default function LootCard({
             onClick={handleSpeak}
             title={t.pronounceTooltip(item.word)}
             aria-label={t.pronounceTooltip(item.word)}
-            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-stone-200 bg-stone-50 text-blue-700 hover:bg-blue-50 focus-visible:outline-2 focus-visible:outline-blue-700"
+            className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700 ${iconBtnClass} ${
+              isUnsaved || isError ? '' : 'text-blue-700 hover:border-blue-200 hover:bg-blue-50'
+            }`}
           >
             <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -208,7 +245,7 @@ export default function LootCard({
             disabled={deleting}
             title={t.deleteWordTooltip(item.word)}
             aria-label={t.deleteWordTooltip(item.word)}
-            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-stone-200 bg-stone-50 text-stone-500 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-wait disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-rose-600"
+            className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border transition-colors duration-150 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-wait disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-rose-600 ${iconBtnClass}`}
           >
             {deleting ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -220,33 +257,44 @@ export default function LootCard({
       </div>
 
       {item.meaning ? (
-        <p className="mt-1.5 text-[13px] font-semibold leading-snug text-blue-800">
+        <p className="mt-2 text-[13px] font-medium leading-snug text-blue-800">
           {item.meaning}
         </p>
       ) : isLoadingMeta ? (
-        <div className="mt-1.5 h-3.5 w-3/4 animate-pulse rounded bg-stone-200/80" />
+        <div className="mt-2 flex flex-col gap-1.5" aria-hidden="true">
+          <div
+            className={`h-3.5 w-4/5 animate-pulse rounded-md ${
+              isUnsaved ? 'bg-amber-200/70' : 'bg-zinc-200/80'
+            }`}
+          />
+          <div
+            className={`h-3 w-1/2 animate-pulse rounded-md ${
+              isUnsaved ? 'bg-amber-200/50' : 'bg-zinc-100'
+            }`}
+          />
+        </div>
       ) : null}
 
       {isError && item.error && (
-        <div className="mt-1.5 flex items-start gap-1 rounded-lg bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-800">
-          <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+        <div className="mt-2 flex items-start gap-1.5 rounded-lg bg-rose-100/80 px-2.5 py-1.5 text-[11px] font-medium text-rose-900">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
           <span className="break-words">{item.error}</span>
         </div>
       )}
 
       {item.context && item.context.toLowerCase() !== item.word.toLowerCase() && (
-        <p className="mt-1.5 line-clamp-2 text-[11px] italic leading-relaxed text-stone-600">
+        <p className={`mt-1.5 line-clamp-2 text-[11.5px] leading-relaxed ${contextTextClass}`}>
           “{item.context}”
         </p>
       )}
 
       {item.phraseSuggestion?.phrase &&
         item.phraseSuggestion.phrase.toLowerCase() !== item.word.toLowerCase() && (
-          <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-blue-200/80 bg-blue-50/70 px-2 py-1.5">
-            <div className="flex min-w-0 items-center gap-1 text-[11px] text-blue-900">
+          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-blue-200/80 bg-blue-50/75 px-2.5 py-1.5">
+            <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-blue-950">
               <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-blue-700" aria-hidden="true" />
               <span className="truncate">
-                <span className="text-blue-700/80">{t.expandPhraseLabel} </span>
+                <span className="text-blue-800/80">{t.expandPhraseLabel} </span>
                 <strong className="font-semibold">“{item.phraseSuggestion.phrase}”</strong>
               </span>
             </div>
@@ -254,7 +302,7 @@ export default function LootCard({
               type="button"
               onClick={handleExpandClick}
               disabled={expanding}
-              className="shrink-0 cursor-pointer rounded-md bg-blue-700 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-blue-800 disabled:opacity-60"
+              className="shrink-0 cursor-pointer rounded-lg bg-blue-700 px-2 py-0.5 text-[10.5px] font-semibold text-white transition-colors duration-150 hover:bg-blue-800 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700"
             >
               {expanding ? t.expanding : t.expandPhraseBtn}
             </button>
@@ -262,12 +310,12 @@ export default function LootCard({
         )}
 
       {echoes.length > 0 && (
-        <div className="mt-2 border-t border-stone-100 pt-2">
-          <div className="mb-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-stone-500">
+        <div className={`mt-2.5 border-t pt-2 ${dividerClass}`}>
+          <div className={`mb-1.5 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide ${mutedTextClass}`}>
             <Link2 className="h-3 w-3" aria-hidden="true" />
-            {t.inArticleTitle}
+            <span>{t.inArticleTitle}</span>
           </div>
-          <div className="flex flex-wrap gap-1">
+          <div className="flex flex-wrap gap-1.5">
             {echoes.map((echo) => {
               const key = `echo:${echo.term.toLowerCase()}`;
               const inLoot = lootWordSet?.has(echo.term.toLowerCase());
@@ -275,21 +323,22 @@ export default function LootCard({
               return (
                 <span
                   key={`${echo.term}-${echo.paragraphIdx}`}
-                  className="inline-flex items-center overflow-hidden rounded-full border border-emerald-200 bg-emerald-50/70 text-[11px] text-emerald-900"
+                  className="inline-flex items-center overflow-hidden rounded-full border border-emerald-200/90 bg-emerald-50/80 text-[11px] text-emerald-900"
                 >
                   <button
                     type="button"
                     onClick={() => onScrollToEcho?.(echo)}
                     title={echo.snippet || t.scrollToEchoTooltip(echo.surfaceForm)}
-                    className="cursor-pointer px-2 py-0.5 font-medium hover:bg-emerald-100"
+                    className="cursor-pointer px-2 py-0.5 font-medium transition-colors duration-150 hover:bg-emerald-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-emerald-700"
                   >
                     {echo.surfaceForm}
                   </button>
+                  <span className="h-3 w-px bg-emerald-200" aria-hidden="true" />
                   <button
                     type="button"
                     disabled={isBusy}
                     onClick={() =>
-                      handleRelatedClick(
+                      handleEchoQuickSave(
                         {
                           word: echo.term,
                           context: echo.snippet || item.context,
@@ -302,7 +351,7 @@ export default function LootCard({
                     }
                     title={inLoot ? t.notifyAlreadyInLoot(echo.term) : t.quickSaveTooltip(echo.term)}
                     aria-label={t.quickSaveTooltip(echo.term)}
-                    className="cursor-pointer border-l border-emerald-200 px-1.5 py-0.5 text-emerald-700 hover:bg-emerald-200/70 disabled:cursor-wait"
+                    className="cursor-pointer px-1.5 py-0.5 text-emerald-700 transition-colors duration-150 hover:bg-emerald-200/70 disabled:cursor-wait focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-emerald-700"
                   >
                     {isBusy ? (
                       <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
@@ -320,63 +369,37 @@ export default function LootCard({
       )}
 
       {similar.length > 0 && (
-        <div className="mt-2 border-t border-stone-100 pt-2">
-          <div className="mb-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-stone-500">
+        <div className={`mt-2.5 border-t pt-2 ${dividerClass}`}>
+          <div className={`mb-1.5 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide ${mutedTextClass}`}>
             <Sparkles className="h-3 w-3" aria-hidden="true" />
-            {t.similarTitle}
+            <span>{t.similarTitle}</span>
           </div>
-          <div className="flex flex-wrap gap-1">
-            {similar.map((sim) => {
-              const key = `sim:${sim.term.toLowerCase()}`;
-              const inLoot = lootWordSet?.has(sim.term.toLowerCase());
-              const isBusy = addingTermKey === key;
-              return (
-                <button
-                  key={sim.term}
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() =>
-                    handleRelatedClick(
-                      {
-                        word: sim.term,
-                        context: item.context,
-                        sourceUrl: item.sourceUrl,
-                        sourceType: item.sourceType,
-                        inNotebook: Boolean(sim.inNotebook),
-                        savedMeaning: sim.savedMeaning || '',
-                      },
-                      key
-                    )
-                  }
-                  title={
-                    sim.inNotebook
-                      ? `${t.savedInNotebook}${sim.savedMeaning ? `: ${sim.savedMeaning}` : ''}`
-                      : inLoot
-                        ? t.notifyAlreadyInLoot(sim.term)
-                        : t.quickSaveTooltip(sim.term)
-                  }
-                  className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-wait ${
-                    sim.inNotebook
-                      ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                      : inLoot
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                        : 'border-stone-200 bg-stone-50 text-stone-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-900'
-                  }`}
-                >
-                  {sim.inNotebook && (
-                    <Star className="h-2.5 w-2.5 fill-amber-500 text-amber-500" aria-hidden="true" />
-                  )}
-                  <span>{sim.term}</span>
-                  {isBusy ? (
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
-                  ) : inLoot ? (
-                    <Check className="h-2.5 w-2.5 text-emerald-700" aria-hidden="true" />
-                  ) : !sim.inNotebook ? (
-                    <Plus className="h-2.5 w-2.5 opacity-70" aria-hidden="true" />
-                  ) : null}
-                </button>
-              );
-            })}
+          <div className="flex flex-wrap gap-1.5">
+            {similar.map((sim) => (
+              <span
+                key={sim.term}
+                title={
+                  sim.inNotebook
+                    ? `${t.savedInNotebook}${sim.savedMeaning ? `: ${sim.savedMeaning}` : ''}`
+                    : t.similarReadOnlyHint
+                }
+                className={`inline-flex select-none items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                  sim.inNotebook
+                    ? 'border-amber-200/90 bg-amber-100/60 text-amber-900'
+                    : isUnsaved
+                      ? 'border-amber-200/70 bg-white/70 text-amber-950/80'
+                      : 'border-zinc-200/80 bg-zinc-50 text-zinc-700'
+                }`}
+              >
+                {sim.inNotebook && (
+                  <Star
+                    className="h-2.5 w-2.5 shrink-0 fill-amber-500 text-amber-500"
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{sim.term}</span>
+              </span>
+            ))}
           </div>
         </div>
       )}

@@ -1,4 +1,4 @@
-import { RefreshCw, Zap } from 'lucide-react';
+import { Info, RefreshCw, Zap } from 'lucide-react';
 import LootCard from './LootCard';
 
 export default function ArticleBattleView({
@@ -7,6 +7,7 @@ export default function ArticleBattleView({
   sheetLang,
   pageIndexStats,
   rescanning = false,
+  hasUnsupportedVideo = false,
   t,
   onRescan,
   onSaveToDb,
@@ -19,50 +20,78 @@ export default function ArticleBattleView({
     pageIndexStats &&
     (pageIndexStats.paragraphCount > 0 || pageIndexStats.tokenCount > 0);
 
+  const nonYtNotice = hasUnsupportedVideo ? (
+    <div
+      role="status"
+      className="flex w-full items-start gap-2.5 rounded-xl border border-sky-200/90 bg-sky-50/75 px-3 py-2.5 text-left"
+    >
+      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-700" aria-hidden="true" />
+      <div className="min-w-0">
+        <p className="text-[12px] font-semibold tracking-[-0.01em] text-sky-950">
+          {t.nonYtVideoNoticeTitle}
+        </p>
+        <p className="mt-0.5 text-[11px] leading-relaxed text-sky-900/90">
+          {t.nonYtVideoNoticeDesc}
+        </p>
+      </div>
+    </div>
+  ) : null;
+
   if (!Array.isArray(loot) || loot.length === 0) {
     return (
-      <div className="flex flex-col items-center justify-center px-3 py-10 text-center">
-        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-blue-200 bg-blue-50 text-blue-700 shadow-2xs">
-          <Zap className="h-6 w-6" aria-hidden="true" />
-        </div>
-        <h2 className="nw-headword text-base font-bold text-stone-900">
-          {t.articleEmptyTitle}
-        </h2>
-        <p className="mt-1.5 max-w-[280px] text-xs leading-relaxed text-stone-600">
-          {t.articleEmptyDesc}
-        </p>
-        <p className="mt-3 rounded-lg bg-stone-100/90 px-2.5 py-1.5 text-[11px] font-medium text-stone-600">
-          {t.articleHintAlt}
-        </p>
+      <div className="flex flex-col gap-3">
+        {nonYtNotice}
 
-        {hasStats && (
-          <p className="nw-tabular mt-3 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-            {t.pageIndexedStats(pageIndexStats.paragraphCount, pageIndexStats.tokenCount)}
+        <div className="flex flex-col items-center justify-center px-3 py-10 text-center">
+          <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-200/80 bg-white text-blue-700">
+            <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+          </div>
+          <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-zinc-900">
+            {t.articleEmptyTitle}
+          </h2>
+          <p className="mt-1.5 max-w-[290px] text-[12px] leading-relaxed text-zinc-600">
+            {t.articleEmptyDesc}
           </p>
-        )}
+          <p className="mt-3 rounded-lg bg-zinc-200/55 px-2.5 py-1.5 text-[11px] font-medium text-zinc-700">
+            {t.articleHintAlt}
+          </p>
 
-        {typeof onRescan === 'function' && (
-          <button
-            type="button"
-            onClick={onRescan}
-            disabled={rescanning}
-            className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-50 disabled:cursor-wait disabled:opacity-70"
-          >
-            <RefreshCw
-              className={`h-3 w-3 ${rescanning ? 'animate-spin text-blue-700' : ''}`}
-              aria-hidden="true"
-            />
-            {rescanning ? t.rescanning : t.rescanPage}
-          </button>
-        )}
+          {hasStats && (
+            <p className="nw-tabular mt-3 inline-flex items-center gap-1.5 rounded-full border border-emerald-200/80 bg-emerald-50/80 px-2.5 py-0.5 text-[10.5px] font-medium text-emerald-800">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+              {t.pageIndexedStats(pageIndexStats.paragraphCount, pageIndexStats.tokenCount)}
+            </p>
+          )}
+
+          {typeof onRescan === 'function' && (
+            <button
+              type="button"
+              onClick={onRescan}
+              disabled={rescanning}
+              className="mt-3 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-3 text-[11px] font-semibold text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin text-blue-700' : ''}`}
+                aria-hidden="true"
+              />
+              {rescanning ? t.rescanning : t.rescanPage}
+            </button>
+          )}
+
+          <p className="mt-5 max-w-[290px] text-[11px] leading-relaxed text-zinc-600">
+            {t.videoSupportFootnote}
+          </p>
+        </div>
       </div>
     );
   }
 
   return (
     <div className="flex flex-col gap-2.5">
-      <div className="flex items-center justify-between gap-2 rounded-lg border border-stone-200/80 bg-white/80 px-2.5 py-1.5 text-[10px]">
-        <span className="nw-tabular truncate font-medium text-stone-600">
+      {nonYtNotice}
+
+      <div className="flex items-center justify-between gap-2 px-0.5 py-0.5 text-[11px]">
+        <span className="nw-tabular truncate font-medium text-zinc-600">
           {hasStats
             ? t.pageIndexedStats(pageIndexStats.paragraphCount, pageIndexStats.tokenCount)
             : rescanning
@@ -74,10 +103,10 @@ export default function ArticleBattleView({
             type="button"
             onClick={onRescan}
             disabled={rescanning}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-stone-200 bg-white px-2 py-0.5 font-semibold text-stone-700 hover:bg-stone-50 disabled:cursor-wait disabled:opacity-70"
+            className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-2 text-[11px] font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700"
           >
             <RefreshCw
-              className={`h-2.5 w-2.5 ${rescanning ? 'animate-spin text-blue-700' : ''}`}
+              className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin text-blue-700' : ''}`}
               aria-hidden="true"
             />
             {rescanning ? t.rescanning : t.rescanPage}

@@ -6,7 +6,7 @@ import {
   Loader2,
   Lock,
   PauseCircle,
-  Swords,
+  Trash2,
   X,
 } from 'lucide-react';
 import { getSidePanelTranslations } from './i18n';
@@ -20,20 +20,70 @@ import { mergeTranscriptChunk } from './utils/transcriptStream';
 import BattleHeader from './components/BattleHeader';
 import ArticleBattleView from './components/ArticleBattleView';
 import VideoTranscriptView from './components/VideoTranscriptView';
-import BattleForgeView from './components/BattleForgeView';
 
 const BATTLE_PORT_NAME = 'notewords-battle-panel';
+
+const NON_YT_VIDEO_HOSTS = [
+  'vimeo.com',
+  'netflix.com',
+  'coursera.org',
+  'udemy.com',
+  'twitch.tv',
+  'bilibili.com',
+  'dailymotion.com',
+  'ted.com',
+  'tiktok.com',
+  'loom.com',
+  'wistia.com',
+  'disneyplus.com',
+  'primevideo.com',
+  'max.com',
+  'hulu.com',
+  'iq.com',
+  'wetv.vip',
+  'fptplay.vn',
+  'vieon.vn',
+];
+
+function hostMatchesDomain(host, domain) {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function isKnownNonYouTubeVideoUrl(urlStr) {
+  try {
+    const u = new URL(urlStr || '');
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    if (hostMatchesDomain(host, 'youtube.com') || host === 'youtu.be') {
+      return false;
+    }
+    if (NON_YT_VIDEO_HOSTS.some((domain) => hostMatchesDomain(host, domain))) {
+      return true;
+    }
+    if (hostMatchesDomain(host, 'facebook.com')) {
+      return /^\/(watch|reel|videos)(?:\/|$)/i.test(u.pathname);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function getYouTubeVideoIdFromUrl(urlStr) {
   try {
     const u = new URL(urlStr || '');
     const host = u.hostname.toLowerCase();
-    if (
-      (host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'youtube.com') &&
-      u.pathname === '/watch'
-    ) {
-      return u.searchParams.get('v') || '';
+    if (host !== 'www.youtube.com' && host !== 'm.youtube.com' && host !== 'youtube.com') {
+      return '';
     }
+    if (u.pathname === '/watch') {
+      const v = u.searchParams.get('v') || '';
+      return /^[A-Za-z0-9_-]{6,20}$/.test(v) ? v : '';
+    }
+    const liveMatch = /^\/live\/([A-Za-z0-9_-]{6,20})(?:\/|$)/.exec(u.pathname);
+    if (liveMatch) return liveMatch[1];
+    const shortsMatch = /^\/shorts\/([A-Za-z0-9_-]{6,20})(?:\/|$)/.exec(u.pathname);
+    if (shortsMatch) return shortsMatch[1];
     return '';
   } catch {
     return '';
@@ -84,9 +134,9 @@ export default function SidePanel() {
   const [activeTitle, setActiveTitle] = useState('');
   const [activeFavIconUrl, setActiveFavIconUrl] = useState('');
   const [activeRestricted, setActiveRestricted] = useState(false);
+  const [hasUnsupportedVideo, setHasUnsupportedVideo] = useState(false);
   const [mode, setMode] = useState('article'); // 'article' | 'video'
 
-  const [view, setView] = useState('arena'); // 'arena' | 'forge'
   const [loot, setLoot] = useState([]);
   const [history, setHistory] = useState(createUndoState);
   const [toast, setToast] = useState(null); // { id, message, variant: 'success' | 'warning' | 'error' | 'info' }
@@ -105,10 +155,25 @@ export default function SidePanel() {
   const myWindowIdRef = useRef(null);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  const portRef = useRef(null);
   const toastTimerRef = useRef(null);
   const rescanTimerRef = useRef(null);
   const pendingRescanToastRef = useRef(false);
   const tRef = useRef(null);
+
+  const notifyPortActiveTab = useCallback((windowId, tabId) => {
+    const port = portRef.current;
+    if (!port) return;
+    try {
+      port.postMessage({
+        type: 'BATTLE_PORT_ACTIVE_TAB',
+        windowId: Number.isInteger(windowId) ? windowId : null,
+        tabId: Number.isInteger(tabId) ? tabId : null,
+      });
+    } catch {
+      // Ignore disconnected port errors
+    }
+  }, []);
 
   const t = getSidePanelTranslations(uiLang);
   tRef.current = t;
@@ -149,6 +214,7 @@ export default function SidePanel() {
         type: startNow ? 'BATTLE_YT_START_NOW' : 'BATTLE_YT_GET_SNAPSHOT',
       });
       if (res?.ok && res.snapshot && tabId === activeTabIdRef.current) {
+        setTabDisconnected(false);
         if (res.snapshot.videoId) activeVideoIdRef.current = res.snapshot.videoId;
         setYtState((prev) => ({
           ...prev,
@@ -166,8 +232,41 @@ export default function SidePanel() {
       }
     } catch {
       if (tabId === activeTabIdRef.current) {
+        if (!isRestrictedUrl(activeUrlRef.current)) {
+          setTabDisconnected(true);
+        }
         setYtState((prev) => ({ ...prev, loading: false }));
       }
+    }
+  }, []);
+
+  const probeUnsupportedVideo = useCallback(async (tabId, urlStr) => {
+    const fastMatch = isKnownNonYouTubeVideoUrl(urlStr);
+    if (tabId === activeTabIdRef.current) {
+      setHasUnsupportedVideo(fastMatch);
+    }
+    if (
+      tabId === null ||
+      tabId === undefined ||
+      isRestrictedUrl(urlStr) ||
+      getYouTubeVideoIdFromUrl(urlStr)
+    ) {
+      return;
+    }
+    try {
+      const res = await chrome.tabs.sendMessage(tabId, {
+        type: 'BATTLE_GET_PAGE_META',
+      });
+      if (
+        tabId === activeTabIdRef.current &&
+        (!urlStr || urlStr === activeUrlRef.current) &&
+        res?.ok &&
+        !res.isYouTube
+      ) {
+        setHasUnsupportedVideo(Boolean(res.hasUnsupportedVideo || fastMatch));
+      }
+    } catch {
+      // Safely ignore disconnected content scripts / errors
     }
   }, []);
 
@@ -183,18 +282,37 @@ export default function SidePanel() {
       const nextMode = nextVideoId ? 'video' : 'article';
 
       const tabChanged = nextTabId !== null && nextTabId !== activeTabIdRef.current;
+      const urlChanged = Boolean(nextUrl && nextUrl !== activeUrlRef.current);
       const videoChanged =
         nextMode === 'video' && nextVideoId && nextVideoId !== activeVideoIdRef.current;
 
       if (nextTabId !== null) {
         activeTabIdRef.current = nextTabId;
         setActiveTabId(nextTabId);
+        notifyPortActiveTab(myWindowIdRef.current, nextTabId);
       }
-      if (nextUrl) setActiveUrl(nextUrl);
+      if (nextUrl) {
+        activeUrlRef.current = nextUrl;
+        setActiveUrl(nextUrl);
+      } else if (tabChanged) {
+        activeUrlRef.current = '';
+        setActiveUrl('');
+      }
       setActiveTitle((prev) => (nextTitle || (tabChanged ? '' : prev)));
       setActiveFavIconUrl((prev) => (nextFav || (tabChanged ? '' : prev)));
       setActiveRestricted(nextRestricted);
       setMode(nextMode);
+
+      if (nextRestricted || nextMode === 'video') {
+        setHasUnsupportedVideo(false);
+      } else if (tabChanged || urlChanged || forceYtSync) {
+        const effectiveUrl = nextUrl || (tabChanged ? '' : activeUrlRef.current);
+        if (nextTabId !== null && effectiveUrl) {
+          probeUnsupportedVideo(nextTabId, effectiveUrl);
+        } else {
+          setHasUnsupportedVideo(isKnownNonYouTubeVideoUrl(effectiveUrl));
+        }
+      }
 
       if (tabChanged || videoChanged) {
         activeVideoIdRef.current = nextVideoId;
@@ -223,7 +341,7 @@ export default function SidePanel() {
         }
       }
     },
-    [requestYtSnapshot]
+    [notifyPortActiveTab, probeUnsupportedVideo, requestYtSnapshot]
   );
 
   const refreshActiveTabInfo = useCallback(async () => {
@@ -235,10 +353,13 @@ export default function SidePanel() {
         myWindowIdRef.current = tab.windowId;
       }
       applyActiveTabSnapshot(tab, { forceYtSync: true });
+      if (tab.id !== undefined) {
+        notifyPortActiveTab(tab.windowId ?? myWindowIdRef.current, tab.id);
+      }
     } catch {
       // Ignore query errors
     }
-  }, [applyActiveTabSnapshot]);
+  }, [applyActiveTabSnapshot, notifyPortActiveTab]);
 
   // Initial settings & auth readiness check
   useEffect(() => {
@@ -301,7 +422,10 @@ export default function SidePanel() {
       chrome.windows
         .getCurrent()
         .then((win) => {
-          if (win?.id !== undefined) myWindowIdRef.current = win.id;
+          if (win?.id !== undefined) {
+            myWindowIdRef.current = win.id;
+            notifyPortActiveTab(win.id, activeTabIdRef.current);
+          }
         })
         .catch(() => {});
     }
@@ -354,7 +478,9 @@ export default function SidePanel() {
       };
     }
 
-    const port = chrome.runtime.connect({ name: BATTLE_PORT_NAME });
+    let unmounted = false;
+    let reconnectTimer = null;
+    let activePort = null;
 
     const onPortMessage = (msg) => {
       if (!msg?.type) return;
@@ -540,18 +666,60 @@ export default function SidePanel() {
       }
     };
 
-    port.onMessage.addListener(onPortMessage);
+    const connectPort = () => {
+      if (unmounted) return;
+      let port;
+      try {
+        port = chrome.runtime.connect({ name: BATTLE_PORT_NAME });
+      } catch {
+        return;
+      }
+      activePort = port;
+      portRef.current = port;
+      port.onMessage.addListener(onPortMessage);
+      try {
+        port.postMessage({
+          type: 'BATTLE_PORT_HELLO',
+          windowId: Number.isInteger(myWindowIdRef.current) ? myWindowIdRef.current : null,
+          tabId: Number.isInteger(activeTabIdRef.current) ? activeTabIdRef.current : null,
+        });
+      } catch {
+        // Ignore post errors on fresh port
+      }
+      port.onDisconnect.addListener(() => {
+        if (portRef.current === port) portRef.current = null;
+        if (activePort === port) activePort = null;
+        if (unmounted) return;
+        if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connectPort();
+        }, 250);
+      });
+    };
+
+    connectPort();
+
     return () => {
+      unmounted = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       chrome.tabs?.onActivated?.removeListener(onDirectTabActivated);
       chrome.tabs?.onUpdated?.removeListener(onDirectTabUpdated);
-      port.onMessage.removeListener(onPortMessage);
-      try {
-        port.disconnect();
-      } catch {
-        // Ignore disconnect error
+      if (activePort) {
+        activePort.onMessage.removeListener(onPortMessage);
+        try {
+          activePort.disconnect();
+        } catch {
+          // Ignore disconnect error
+        }
+        activePort = null;
       }
+      portRef.current = null;
     };
-  }, [applyActiveTabSnapshot, refreshActiveTabInfo]);
+  }, [applyActiveTabSnapshot, notifyPortActiveTab, refreshActiveTabInfo]);
 
   const handleTogglePause = useCallback(async () => {
     const nextPaused = !paused;
@@ -563,7 +731,7 @@ export default function SidePanel() {
         tabId: activeTabId,
       });
       if (!nextPaused && mode === 'video' && activeTabId !== null) {
-        requestYtSnapshot(activeTabId);
+        requestYtSnapshot(activeTabId, { startNow: true });
       }
     } catch {
       // Ignore error
@@ -1138,6 +1306,26 @@ export default function SidePanel() {
     [handleYtControl]
   );
 
+  const handleLookupTranscriptWord = useCallback(
+    async (word) => {
+      const clean = String(word || '').trim();
+      if (!clean) return { word: '', meaning: '', phonetic: '', partOfSpeech: '' };
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: 'LOOKUP_WORD',
+          payload: { word: clean, lang: sheetLang, fastOnly: true },
+        });
+        if (res?.ok && res.data) {
+          return res.data;
+        }
+      } catch {
+        // Ignore lookup error
+      }
+      return { word: clean, meaning: '', phonetic: '', partOfSpeech: '' };
+    },
+    [sheetLang]
+  );
+
   const handleRescanPage = useCallback(async () => {
     if (activeTabId === null) return;
     if (pausedRef.current) {
@@ -1197,11 +1385,10 @@ export default function SidePanel() {
   const handleClearLoot = useCallback(() => {
     setLoot([]);
     setHistory(createUndoState());
-    setView('arena');
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#FAF8F4] text-stone-900">
+    <div className="flex min-h-screen flex-col bg-[#F7F7F5] text-zinc-900">
       <BattleHeader
         mode={mode}
         paused={paused}
@@ -1221,22 +1408,24 @@ export default function SidePanel() {
       />
 
       {activeRestricted && (
-        <div className="mx-3 mt-2 flex items-start gap-2 rounded-xl border border-stone-200 bg-stone-100 px-3 py-2 text-[11px] text-stone-700">
-          <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-500" aria-hidden="true" />
-          <span>{t.tabRestrictedDesc}</span>
+        <div className="mx-3 mt-2 flex items-start gap-2 rounded-xl border border-zinc-200/80 bg-zinc-100/90 px-3 py-2 text-[11px] text-zinc-700">
+          <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" aria-hidden="true" />
+          <span className="leading-relaxed">{t.tabRestrictedDesc}</span>
         </div>
       )}
 
       {tabDisconnected && !activeRestricted && (
-        <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+        <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-xl border border-amber-300/90 bg-amber-50/90 px-3 py-2 text-[11px] text-amber-950">
           <div className="min-w-0">
-            <p className="font-bold">{t.tabNeedsReloadTitle}</p>
-            <p className="text-[10px] text-amber-900/85">{t.tabNeedsReloadDesc}</p>
+            <p className="font-semibold tracking-[-0.01em]">{t.tabNeedsReloadTitle}</p>
+            <p className="mt-0.5 text-[10.5px] leading-relaxed text-amber-900/90">
+              {t.tabNeedsReloadDesc}
+            </p>
           </div>
           <button
             type="button"
             onClick={handleReloadActiveTab}
-            className="shrink-0 cursor-pointer rounded-lg bg-amber-900 px-2.5 py-1 text-[10px] font-bold text-amber-50 hover:bg-amber-950"
+            className="shrink-0 cursor-pointer rounded-lg bg-amber-900 px-2.5 py-1.5 text-[11px] font-semibold text-amber-50 transition-colors hover:bg-amber-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-amber-900"
           >
             {t.reloadTabBtn}
           </button>
@@ -1244,25 +1433,27 @@ export default function SidePanel() {
       )}
 
       {!isConfigured && (
-        <div className="mx-3 mt-2 flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
-          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span>{t.unconfiguredNotice}</span>
+        <div className="mx-3 mt-2 flex items-start gap-2 rounded-xl border border-amber-300/90 bg-amber-50/90 px-3 py-2 text-[11px] text-amber-950">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+          <span className="leading-relaxed">{t.unconfiguredNotice}</span>
         </div>
       )}
 
       {paused && (
-        <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-100/80 px-3 py-2">
+        <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-xl border border-amber-300/90 bg-amber-50/95 px-3 py-2">
           <div className="flex min-w-0 items-center gap-2">
-            <PauseCircle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
+            <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
             <div className="min-w-0">
-              <p className="text-[11px] font-bold text-amber-950">{t.pausedBannerTitle}</p>
-              <p className="truncate text-[10px] text-amber-900/90">{t.pausedBannerDesc}</p>
+              <p className="text-[11px] font-semibold tracking-[-0.01em] text-amber-950">
+                {t.pausedBannerTitle}
+              </p>
+              <p className="truncate text-[10.5px] text-amber-900/90">{t.pausedBannerDesc}</p>
             </div>
           </div>
           <button
             type="button"
             onClick={handleTogglePause}
-            className="shrink-0 cursor-pointer rounded-lg bg-amber-900 px-2.5 py-1 text-[10px] font-bold text-amber-50 hover:bg-amber-950"
+            className="shrink-0 cursor-pointer rounded-lg bg-amber-900 px-2.5 py-1.5 text-[11px] font-semibold text-amber-50 transition-colors hover:bg-amber-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-amber-900"
           >
             {t.resumeBtn}
           </button>
@@ -1270,24 +1461,13 @@ export default function SidePanel() {
       )}
 
       <main className="flex-1 overflow-y-auto px-3 py-3 pb-16">
-        {view === 'forge' ? (
-          <BattleForgeView
-            loot={loot}
-            topic={mode === 'video' ? ytState.title || activeTitle : activeTitle}
-            tabId={activeTabId}
-            sheetLang={sheetLang}
-            uiLang={uiLang}
-            t={t}
-            onBack={() => setView('arena')}
-            onClearLoot={handleClearLoot}
-            onJumpToVideoTime={handleJumpToVideoTime}
-          />
-        ) : mode === 'video' ? (
+        {mode === 'video' ? (
           <VideoTranscriptView
             ytState={ytState}
             loot={loot}
             lootWordSet={lootWordSet}
             sheetLang={sheetLang}
+            battlePaused={paused}
             t={t}
             onControl={handleYtControl}
             onCaptureFromCue={handleCaptureFromCue}
@@ -1296,6 +1476,7 @@ export default function SidePanel() {
             onExpandPhrase={handleExpandPhrase}
             onQuickSaveRelated={handleQuickSaveRelated}
             onJumpToVideoTime={handleJumpToVideoTime}
+            onLookupWord={handleLookupTranscriptWord}
           />
         ) : (
           <ArticleBattleView
@@ -1304,6 +1485,7 @@ export default function SidePanel() {
             sheetLang={sheetLang}
             pageIndexStats={pageIndexStats}
             rescanning={rescanning}
+            hasUnsupportedVideo={hasUnsupportedVideo}
             t={t}
             onRescan={handleRescanPage}
             onSaveToDb={handleSaveItemToDb}
@@ -1320,20 +1502,20 @@ export default function SidePanel() {
           key={toast.id}
           role={toast.variant === 'error' ? 'alert' : 'status'}
           aria-live={toast.variant === 'error' ? 'assertive' : 'polite'}
-          className={`fixed bottom-14 left-3 right-3 z-30 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px] font-semibold shadow-lg ${
+          className={`fixed bottom-16 left-3 right-3 z-30 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px] font-semibold shadow-lg ${
             toast.variant === 'error'
               ? 'bg-rose-800 text-rose-50'
               : toast.variant === 'warning'
                 ? 'bg-amber-800 text-amber-50'
                 : toast.variant === 'success'
                   ? 'bg-emerald-800 text-emerald-50'
-                  : 'bg-stone-900 text-stone-50'
+                  : 'bg-zinc-900 text-zinc-50'
           }`}
         >
           <div className="flex min-w-0 items-center gap-1.5">
             {toast.variant === 'success' ? (
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            ) : (toast.variant === 'error' || toast.variant === 'warning') ? (
+            ) : toast.variant === 'error' || toast.variant === 'warning' ? (
               <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             ) : null}
             <span className="break-words">{toast.message}</span>
@@ -1342,49 +1524,57 @@ export default function SidePanel() {
             type="button"
             onClick={() => setToast(null)}
             aria-label={t.dismissToastAria}
-            className="shrink-0 cursor-pointer rounded p-0.5 opacity-80 hover:opacity-100"
+            className="shrink-0 cursor-pointer rounded-md p-0.5 opacity-85 transition-opacity hover:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-white"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       )}
 
-      {/* Quiet bottom loot bar — practice sleeps until user clicks Forge */}
-      {view === 'arena' && (
-        <footer className="sticky bottom-0 z-20 flex items-center justify-between gap-2 border-t border-stone-200/90 bg-[#FAF8F4]/98 px-3 py-2 backdrop-blur-xs">
-          <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-stone-700">
-            <Swords className="h-3.5 w-3.5 shrink-0 text-blue-700" aria-hidden="true" />
-            <span className="nw-tabular truncate">{t.lootCount(loot.length)}</span>
-          </div>
+      <footer className="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-t border-zinc-200/80 bg-[#F7F7F5] px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="nw-tabular truncate text-[12px] font-semibold text-zinc-700">
+            {t.lootCount(loot.length)}
+          </span>
+          {unsavedItems.length > 0 && (
+            <span className="nw-tabular inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-300/90 bg-amber-50 px-2 py-0.5 text-[10.5px] font-semibold whitespace-nowrap text-amber-900">
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+              {t.unsavedCountBadge(unsavedItems.length)}
+            </span>
+          )}
+        </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {unsavedItems.length > 0 && (
-              <button
-                type="button"
-                onClick={handleSaveAllToDb}
-                disabled={savingAll}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-bold text-blue-800 transition-colors hover:bg-blue-100 disabled:cursor-wait disabled:opacity-60"
-              >
-                {savingAll ? (
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Database className="h-3 w-3" aria-hidden="true" />
-                )}
-                <span>{savingAll ? t.savingAllBtn : t.saveAllBtn(unsavedItems.length)}</span>
-              </button>
-            )}
-
+        <div className="flex shrink-0 items-center gap-1.5">
+          {loot.length > 0 && (
             <button
               type="button"
-              onClick={() => setView('forge')}
-              disabled={loot.length === 0}
-              className="cursor-pointer rounded-lg bg-blue-700 px-3 py-1.5 text-[11px] font-bold text-white shadow-2xs transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-40"
+              onClick={handleClearLoot}
+              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-zinc-200/80 bg-white px-2.5 text-[11px] font-semibold whitespace-nowrap text-zinc-700 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700"
             >
-              {t.forgeBtn}
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t.clearLootBtn}</span>
             </button>
-          </div>
-        </footer>
-      )}
+          )}
+
+          {unsavedItems.length > 0 && (
+            <button
+              type="button"
+              onClick={handleSaveAllToDb}
+              disabled={savingAll}
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-blue-700 px-3 text-[11px] font-semibold whitespace-nowrap text-white transition-colors hover:bg-blue-800 disabled:cursor-wait disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700"
+            >
+              {savingAll ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Database className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span className="nw-tabular">
+                {savingAll ? t.savingAllBtn : t.saveAllBtn(unsavedItems.length)}
+              </span>
+            </button>
+          )}
+        </div>
+      </footer>
     </div>
   );
 }

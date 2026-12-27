@@ -643,8 +643,31 @@ export function createShadowUi({
   let lastAnchorRect = null;
   const activeToasts = [];
 
+  function getHostMountTarget() {
+    const fs =
+      document.fullscreenElement || document.webkitFullscreenElement || null;
+    if (fs && fs !== document.documentElement) {
+      if (fs.tagName === 'VIDEO' || fs.tagName === 'IFRAME') {
+        return fs.parentElement || document.documentElement || document.body;
+      }
+      return fs;
+    }
+    return document.documentElement || document.body;
+  }
+
+  function syncHostMount() {
+    if (!hostEl) return;
+    const target = getHostMountTarget();
+    if (target && hostEl.parentNode !== target) {
+      target.appendChild(hostEl);
+    }
+  }
+
   function ensureMounted() {
-    if (shadowRoot && document.contains(hostEl)) return;
+    if (shadowRoot && hostEl && document.contains(hostEl)) {
+      syncHostMount();
+      return;
+    }
 
     hostEl = document.createElement('div');
     hostEl.id = HOST_ID;
@@ -770,8 +793,14 @@ export function createShadowUi({
     shadowRoot.appendChild(battleChipEl);
     shadowRoot.appendChild(toastStackEl);
 
-    (document.documentElement || document.body).appendChild(hostEl);
+    const mountTarget = getHostMountTarget();
+    if (mountTarget) {
+      mountTarget.appendChild(hostEl);
+    }
   }
+
+  document.addEventListener('fullscreenchange', syncHostMount);
+  document.addEventListener('webkitfullscreenchange', syncHostMount);
 
   function isHostEvent(target) {
     return Boolean(hostEl && (target === hostEl || hostEl.contains(target)));

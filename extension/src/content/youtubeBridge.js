@@ -10,7 +10,9 @@
  *   toggle_play, and caption track switching.
  */
 
-export function getYouTubeVideoId(urlStr = window.location.href) {
+export function getYouTubeVideoId(
+  urlStr = typeof window !== 'undefined' ? window.location.href : ''
+) {
   try {
     const u = new URL(urlStr);
     const host = u.hostname.toLowerCase();
@@ -21,6 +23,10 @@ export function getYouTubeVideoId(urlStr = window.location.href) {
       const v = u.searchParams.get('v') || '';
       return /^[A-Za-z0-9_-]{6,20}$/.test(v) ? v : '';
     }
+    const liveMatch = /^\/live\/([A-Za-z0-9_-]{6,20})(?:\/|$)/.exec(u.pathname);
+    if (liveMatch) return liveMatch[1];
+    const shortsMatch = /^\/shorts\/([A-Za-z0-9_-]{6,20})(?:\/|$)/.exec(u.pathname);
+    if (shortsMatch) return shortsMatch[1];
     return '';
   } catch {
     return '';
@@ -151,7 +157,28 @@ function decodeHtmlEntities(str) {
   }
 }
 
-function parseJson3Cues(json) {
+export function parseTimestampToSeconds(tsStr) {
+  const raw = String(tsStr || '').trim().replace(',', '.');
+  if (!raw) return NaN;
+  const parts = raw.split(':').map((p) => Number(p.trim()));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return NaN;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return NaN;
+}
+
+function clampCueEndTimes(cues) {
+  for (let i = 0; i < cues.length - 1; i += 1) {
+    if (cues[i].endSec > cues[i + 1].startSec + 0.15) {
+      cues[i].endSec = Number(
+        Math.max(cues[i].startSec + 0.35, cues[i + 1].startSec).toFixed(2)
+      );
+    }
+  }
+  return cues;
+}
+
+export function parseJson3Cues(json) {
   const events = Array.isArray(json?.events) ? json.events : [];
   const cues = [];
   for (let i = 0; i < events.length; i += 1) {
@@ -173,13 +200,180 @@ function parseJson3Cues(json) {
       text: rawText,
     });
   }
-  // Clamp overlapping endSec to next cue startSec for clean highlighting
-  for (let i = 0; i < cues.length - 1; i += 1) {
-    if (cues[i].endSec > cues[i + 1].startSec + 0.15) {
-      cues[i].endSec = Math.max(cues[i].startSec + 0.35, cues[i + 1].startSec);
+  return clampCueEndTimes(cues);
+}
+
+export function parseWebVttCues(vttText) {
+  const raw = String(vttText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!raw.trim()) return [];
+  const blocks = raw.split(/\n{2,}/);
+  const cues = [];
+  const tsRe = /((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)/;
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const lines = blocks[i].split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) continue;
+    let tsIdx = -1;
+    let match = null;
+    for (let j = 0; j < Math.min(lines.length, 2); j += 1) {
+      const m = tsRe.exec(lines[j]);
+      if (m) {
+        tsIdx = j;
+        match = m;
+        break;
+      }
+    }
+    if (tsIdx < 0 || !match) continue;
+    const startSec = parseTimestampToSeconds(match[1]);
+    const endSec = parseTimestampToSeconds(match[2]);
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) continue;
+    const text = lines
+      .slice(tsIdx + 1)
+      .join(' ')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) continue;
+    cues.push({
+      id: `vtt-${cues.length}-${Math.round(startSec * 100)}`,
+      startSec: Number(Math.max(0, startSec).toFixed(2)),
+      endSec: Number(Math.max(startSec + 0.4, endSec).toFixed(2)),
+      text,
+    });
+  }
+  return clampCueEndTimes(cues);
+}
+
+function extractRunsOrText(val) {
+  if (!val) return '';
+  if (typeof val === 'string') return val;
+  if (typeof val.simpleText === 'string') return val.simpleText;
+  if (typeof val.content === 'string') return val.content;
+  if (Array.isArray(val.runs)) {
+    return val.runs.map((r) => String(r?.text || '')).join('');
+  }
+  return '';
+}
+
+export function parseInnerTubeTranscriptCues(jsonOrStr) {
+  let root = jsonOrStr;
+  if (typeof root === 'string') {
+    try {
+      root = JSON.parse(root);
+    } catch {
+      return [];
     }
   }
-  return cues;
+  if (!root || typeof root !== 'object') return [];
+
+  const collected = [];
+  const seen = new WeakSet();
+  const stack = [root];
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+
+    if (node.transcriptSegmentRenderer && typeof node.transcriptSegmentRenderer === 'object') {
+      const r = node.transcriptSegmentRenderer;
+      const text = extractRunsOrText(r.snippet).replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+      const startMs = Number(r.startMs);
+      const endMs = Number(r.endMs);
+      let startSec = Number.isFinite(startMs) ? startMs / 1000 : NaN;
+      if (!Number.isFinite(startSec)) {
+        startSec = parseTimestampToSeconds(extractRunsOrText(r.startTimeText));
+      }
+      if (text && Number.isFinite(startSec)) {
+        const endSec =
+          Number.isFinite(endMs) && endMs > startSec * 1000
+            ? endMs / 1000
+            : startSec + 2.5;
+        collected.push({
+          startSec: Number(Math.max(0, startSec).toFixed(2)),
+          endSec: Number(Math.max(startSec + 0.4, endSec).toFixed(2)),
+          text,
+        });
+      }
+      continue;
+    }
+
+    if (node.transcriptSegmentViewModel && typeof node.transcriptSegmentViewModel === 'object') {
+      const vm = node.transcriptSegmentViewModel;
+      const text = (
+        extractRunsOrText(vm.snippet) ||
+        extractRunsOrText(vm.text) ||
+        extractRunsOrText(vm.transcriptSegmentText)
+      )
+        .replace(/\r?\n/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const startMs = Number(vm.startMs);
+      const endMs = Number(vm.endMs);
+      let startSec = Number.isFinite(startMs) ? startMs / 1000 : NaN;
+      if (!Number.isFinite(startSec)) {
+        startSec = parseTimestampToSeconds(
+          extractRunsOrText(vm.timestamp) || extractRunsOrText(vm.startTimeText)
+        );
+      }
+      if (text && Number.isFinite(startSec)) {
+        const endSec =
+          Number.isFinite(endMs) && endMs > startSec * 1000
+            ? endMs / 1000
+            : startSec + 2.5;
+        collected.push({
+          startSec: Number(Math.max(0, startSec).toFixed(2)),
+          endSec: Number(Math.max(startSec + 0.4, endSec).toFixed(2)),
+          text,
+        });
+      }
+      continue;
+    }
+
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i -= 1) {
+        const item = node[i];
+        if (item && typeof item === 'object') stack.push(item);
+      }
+    } else {
+      const keys = Object.keys(node);
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        const val = node[keys[i]];
+        if (val && typeof val === 'object') stack.push(val);
+      }
+    }
+  }
+
+  collected.sort((a, b) => a.startSec - b.startSec);
+  const cues = collected.map((c, idx) => ({
+    id: `it-${idx}-${Math.round(c.startSec * 100)}`,
+    startSec: c.startSec,
+    endSec: c.endSec,
+    text: c.text,
+  }));
+  return clampCueEndTimes(cues);
+}
+
+export function parseDomTranscriptSegments(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+  const cues = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!seg) continue;
+    const text = String(seg.text || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const parsedTs = parseTimestampToSeconds(seg.timestamp);
+    const prevStart = cues.length > 0 ? cues[cues.length - 1].startSec : 0;
+    const startSec = Number.isFinite(parsedTs) ? parsedTs : cues.length === 0 ? 0 : prevStart + 2.5;
+    cues.push({
+      id: `dom-${i}-${Math.round(startSec * 100)}`,
+      startSec: Number(Math.max(0, startSec).toFixed(2)),
+      endSec: Number((Math.max(0, startSec) + 2.8).toFixed(2)),
+      text,
+    });
+  }
+  return clampCueEndTimes(cues);
 }
 
 function parseXmlCues(xmlText) {
@@ -284,7 +478,8 @@ function readVisibleYouTubeCaptionText() {
 }
 
 const FETCH_TIMEOUT_MS = 5000;
-const MAIN_WORLD_TIMEOUT_MS = 250;
+const MAIN_WORLD_TIMEOUT_MS = 800;
+const RETRY_AFTER_ERROR_MS = 4000;
 const SESSION_CACHE_PREFIX = 'NW_YT_CAP_V1::';
 const SESSION_CACHE_ORDER_KEY = 'NW_YT_CAP_ORDER_V1';
 const SESSION_CACHE_MAX = 8;
@@ -388,25 +583,148 @@ function requestMainWorldPlayerData(videoId, timeoutMs = MAIN_WORLD_TIMEOUT_MS) 
   });
 }
 
-function findMatchingLiveTimedtextUrl(liveUrls, selectedTrack, videoId) {
+function requestMainWorldFetch(url, signal, timeoutMs = FETCH_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    if (!url || signal?.aborted) {
+      resolve({ ok: false, body: '' });
+      return;
+    }
+    const reqId = `ytf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      window.removeEventListener('message', onMsg);
+      resolve(result);
+    };
+    const onAbort = () => finish({ ok: false, body: '' });
+    const timer = setTimeout(() => finish({ ok: false, body: '' }), timeoutMs);
+    const onMsg = (event) => {
+      if (event.source !== window) return;
+      const d = event.data;
+      if (!d || d.source !== MAIN_SOURCE || d.type !== 'MAIN_FETCH_RESULT' || d.reqId !== reqId) {
+        return;
+      }
+      finish({ ok: Boolean(d.ok), body: String(d.body || '') });
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    window.addEventListener('message', onMsg);
+    window.postMessage(
+      {
+        source: BRIDGE_SOURCE,
+        type: 'FETCH_TIMEDTEXT_IN_MAIN',
+        reqId,
+        url,
+      },
+      '*'
+    );
+  });
+}
+
+function requestMainWorldTranscriptFallback(videoId, signal, timeoutMs = 4500) {
+  return new Promise((resolve) => {
+    if (!videoId || signal?.aborted) {
+      resolve({ ok: false, kind: '', body: '', segments: [] });
+      return;
+    }
+    const reqId = `ytb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      window.removeEventListener('message', onMsg);
+      resolve(result);
+    };
+    const onAbort = () => finish({ ok: false, kind: '', body: '', segments: [] });
+    const timer = setTimeout(
+      () => finish({ ok: false, kind: '', body: '', segments: [] }),
+      timeoutMs
+    );
+    const onMsg = (event) => {
+      if (event.source !== window) return;
+      const d = event.data;
+      if (
+        !d ||
+        d.source !== MAIN_SOURCE ||
+        d.type !== 'YT_TRANSCRIPT_FALLBACK_RESULT' ||
+        d.reqId !== reqId
+      ) {
+        return;
+      }
+      finish({
+        ok: Boolean(d.ok),
+        kind: String(d.kind || ''),
+        body: String(d.body || ''),
+        segments: Array.isArray(d.segments) ? d.segments : [],
+      });
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    window.addEventListener('message', onMsg);
+    window.postMessage(
+      {
+        source: BRIDGE_SOURCE,
+        type: 'REQUEST_YT_TRANSCRIPT_FALLBACK',
+        reqId,
+        videoId,
+      },
+      '*'
+    );
+  });
+}
+
+export function findMatchingLiveTimedtextUrl(
+  liveUrls,
+  selectedTrack,
+  videoId,
+  { allowAnyFallback = false } = {}
+) {
   if (!Array.isArray(liveUrls) || liveUrls.length === 0) return '';
-  const lang = selectedTrack?.languageCode || '';
+  const lang = String(selectedTrack?.languageCode || '').trim();
+  const baseLang = lang.split('-')[0].toLowerCase();
   const wantsAsr = Boolean(selectedTrack?.isAuto);
+
+  const validEntries = [];
   for (let i = 0; i < liveUrls.length; i += 1) {
     const urlStr = String(liveUrls[i] || '');
     if (!urlStr.includes('/api/timedtext')) continue;
-    if (videoId && !urlStr.includes(`v=${videoId}`)) continue;
     try {
       const u = new URL(urlStr);
-      const uLang = u.searchParams.get('lang') || '';
-      const uKind = u.searchParams.get('kind') || '';
-      if (lang && uLang && uLang !== lang) continue;
-      if (uKind === 'asr' && !wantsAsr && lang) continue;
-      u.searchParams.set('fmt', 'json3');
-      return u.toString();
+      if (u.searchParams.get('type') === 'list') continue;
+      if (videoId && u.searchParams.get('v') !== videoId) continue;
+      validEntries.push({
+        url: u.toString(),
+        lang: String(u.searchParams.get('lang') || '').trim(),
+        kind: String(u.searchParams.get('kind') || '').trim(),
+      });
     } catch {
       // Skip malformed URL
     }
+  }
+  if (validEntries.length === 0) return '';
+
+  // Pass 1: exact language + asr match
+  if (lang) {
+    const exact = validEntries.find(
+      (e) => e.lang === lang && (e.kind === 'asr') === wantsAsr
+    );
+    if (exact) return exact.url;
+  }
+
+  // Pass 2: base language prefix match (e.g. en <-> en-US)
+  if (baseLang) {
+    const byBase = validEntries.find(
+      (e) => e.lang && e.lang.split('-')[0].toLowerCase() === baseLang
+    );
+    if (byBase) return byBase.url;
+  }
+
+  // Pass 3: any live timedtext URL for this videoId when fallback is allowed
+  if (allowAnyFallback) {
+    return validEntries[0].url;
   }
   return '';
 }
@@ -415,9 +733,10 @@ function getIsolatedLiveTimedtextUrls(videoId) {
   const urls = [];
   try {
     const entries = performance.getEntriesByType('resource') || [];
-    for (let i = entries.length - 1; i >= 0 && urls.length < 6; i -= 1) {
+    for (let i = entries.length - 1; i >= 0 && urls.length < 10; i -= 1) {
       const name = String(entries[i]?.name || '');
       if (!name.includes('/api/timedtext')) continue;
+      if (name.includes('type=list')) continue;
       if (videoId && !name.includes(`v=${videoId}`)) continue;
       if (!urls.includes(name)) urls.push(name);
     }
@@ -432,13 +751,19 @@ function parseCaptionBody(bodyText) {
   if (!trimmed) return [];
   if (trimmed.startsWith('{')) {
     try {
-      return parseJson3Cues(JSON.parse(trimmed));
+      const parsed = JSON.parse(trimmed);
+      const json3 = parseJson3Cues(parsed);
+      if (json3.length > 0) return json3;
+      return parseInnerTubeTranscriptCues(parsed);
     } catch {
       return [];
     }
   }
   if (trimmed.startsWith('<')) {
     return parseXmlCues(trimmed);
+  }
+  if (trimmed.startsWith('WEBVTT')) {
+    return parseWebVttCues(trimmed);
   }
   return [];
 }
@@ -472,12 +797,15 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
   let lastLivePreviewText = '';
   let lastLivePreviewEmitMs = 0;
   let lastError = '';
+  let lastFailedAt = 0;
   let transcriptAbortCtrl = null;
   let isLoadingCaptions = false;
   let loadingVideoId = '';
   let loadingTrackKey = '';
   let liveCaptionObserver = null;
   let pendingCaptureWaiter = null; // { videoId, trackKey, lang, resolve }
+  let bridgeListenersAttached = false;
+  let mainWorldActivated = false;
 
   let videoEl = null;
   let lastTimeSentMs = 0;
@@ -774,22 +1102,23 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
   }
 
   function handleMainWorldTimedtextCaptured(data) {
+    if (!isActiveAndUnpaused()) return;
     const vid = String(data?.videoId || '').trim();
     const activeVid = getYouTubeVideoId();
     if (!vid || (activeVid && vid !== activeVid)) return;
 
+    // Parse cues FIRST so empty/type=list payloads never resolve waiters or overwrite UI
+    const cues = parseCaptionBody(data.body);
+    if (cues.length === 0) return;
+
     // 1. If loadCaptions is actively awaiting a capture, resolve it immediately!
     if (pendingCaptureWaiter && pendingCaptureWaiter.videoId === vid) {
       const waiter = pendingCaptureWaiter;
-      waiter.resolve(data);
+      waiter.resolve({ ...data, cues });
       return;
     }
 
     // 2. Opportunistic push (e.g., user toggled CC on manually or switched CC in player)
-    if (!isActiveAndUnpaused()) return;
-    const cues = parseCaptionBody(data.body);
-    if (cues.length === 0) return;
-
     const trackKey = String(data.trackKey || `${data.lang || ''}${data.kind === 'asr' ? ':asr' : ''}`);
     if (cachedCues.length > 0 && currentVideoId === vid && activeTrackKey === trackKey) {
       return;
@@ -827,65 +1156,176 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
     });
   }
 
-  window.addEventListener('message', (event) => {
+  function handleMainWorldTranscriptCaptured(data) {
+    if (!isActiveAndUnpaused()) return;
+    const vid = String(data?.videoId || '').trim();
+    const activeVid = getYouTubeVideoId();
+    if (!vid || (activeVid && vid !== activeVid)) return;
+
+    const cues = parseInnerTubeTranscriptCues(data.body);
+    if (cues.length === 0) return;
+
+    if (pendingCaptureWaiter && pendingCaptureWaiter.videoId === vid) {
+      const waiter = pendingCaptureWaiter;
+      waiter.resolve({ videoId: vid, body: data.body, cues, fromInnerTube: true });
+      return;
+    }
+
+    if (cachedCues.length > 0) return;
+
+    currentVideoId = vid;
+    currentTitle = currentTitle || getCleanVideoTitle();
+    if (!activeTrackKey) activeTrackKey = 'default';
+    if (cachedTracks.length === 0) {
+      cachedTracks = [
+        {
+          key: 'default',
+          languageCode: 'en',
+          label: 'Transcript',
+          isAuto: false,
+          baseUrl: '',
+        },
+      ];
+    }
+    const serializableTracks = cachedTracks.map(({ key, languageCode, label, isAuto }) => ({
+      key,
+      languageCode,
+      label,
+      isAuto,
+    }));
+    writeSessionCaptionCache(vid, {
+      videoId: vid,
+      title: currentTitle,
+      tracks: cachedTracks,
+      activeTrackKey,
+      cues,
+    });
+    const ctrl = new AbortController();
+    transcriptAbortCtrl = ctrl;
+    emitCuesProgressively({
+      videoId: vid,
+      title: currentTitle,
+      serializableTracks,
+      trackKey: activeTrackKey,
+      allCues: cues,
+      signal: ctrl.signal,
+    }).finally(() => {
+      if (transcriptAbortCtrl === ctrl) transcriptAbortCtrl = null;
+    });
+  }
+
+  function onWindowMessage(event) {
+    if (!isActiveAndUnpaused()) return;
     if (event.source !== window) return;
     const d = event.data;
-    if (!d || d.source !== MAIN_SOURCE || d.type !== 'TIMEDTEXT_CAPTURED') return;
-    handleMainWorldTimedtextCaptured(d);
-  });
+    if (!d || d.source !== MAIN_SOURCE) return;
+    if (d.type === 'TIMEDTEXT_CAPTURED') {
+      handleMainWorldTimedtextCaptured(d);
+    } else if (d.type === 'GET_TRANSCRIPT_CAPTURED') {
+      handleMainWorldTranscriptCaptured(d);
+    }
+  }
+
+  function attachBridgeListeners() {
+    if (bridgeListenersAttached) return;
+    bridgeListenersAttached = true;
+    window.addEventListener('message', onWindowMessage);
+    document.addEventListener('play', onDocumentVideoPlay, true);
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+    window.addEventListener('yt-navigate-finish', onNavigate);
+    window.addEventListener('popstate', onNavigate);
+  }
+
+  function detachBridgeListeners() {
+    if (!bridgeListenersAttached) return;
+    bridgeListenersAttached = false;
+    window.removeEventListener('message', onWindowMessage);
+    document.removeEventListener('play', onDocumentVideoPlay, true);
+    document.removeEventListener('fullscreenchange', onFullscreenChange);
+    document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
+    window.removeEventListener('yt-navigate-finish', onNavigate);
+    window.removeEventListener('popstate', onNavigate);
+  }
+
+  function activateMainWorld() {
+    if (mainWorldActivated) return;
+    mainWorldActivated = true;
+    postToMainWorld({ type: 'SET_BATTLE_ACTIVE', active: true });
+  }
+
+  function deactivateMainWorld() {
+    if (!mainWorldActivated) return;
+    mainWorldActivated = false;
+    postToMainWorld({ type: 'SET_BATTLE_ACTIVE', active: false });
+  }
 
   function cancel() {
     cancelTranscriptFetch();
     restoreSlowReplay();
     abLoop = null;
     detachVideoListeners();
+    detachBridgeListeners();
+    deactivateMainWorld();
   }
 
   async function fetchTrackCues(track, liveTimedtextUrl, signal) {
-    const base = track.baseUrl;
-    const sep = base.includes('?') ? '&' : '?';
-    const trackJson3Url = `${base}${sep}fmt=json3`;
-
-    // Prefer YouTube player's live /api/timedtext URL first (carries active `pot` token!)
     const candidates = [];
-    if (liveTimedtextUrl) candidates.push({ url: liveTimedtextUrl, mode: 'json3' });
-    if (trackJson3Url !== liveTimedtextUrl) candidates.push({ url: trackJson3Url, mode: 'json3' });
+    const seen = new Set();
+    const pushUrl = (u, preferMain = false) => {
+      const s = String(u || '').trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      candidates.push({ url: s, preferMain });
+    };
 
-    let gotEmpty200 = false;
+    if (liveTimedtextUrl) {
+      pushUrl(liveTimedtextUrl, true);
+      try {
+        const u = new URL(liveTimedtextUrl);
+        if (u.searchParams.get('fmt') !== 'json3') {
+          u.searchParams.set('fmt', 'json3');
+          pushUrl(u.toString(), true);
+        }
+      } catch {
+        // Skip malformed URL
+      }
+    }
+
+    if (track?.baseUrl) {
+      const base = track.baseUrl;
+      const sep = base.includes('?') ? '&' : '?';
+      pushUrl(`${base}${sep}fmt=json3`, false);
+    }
 
     for (let i = 0; i < candidates.length; i += 1) {
       const cand = candidates[i];
+      if (signal?.aborted) throw new Error('Aborted');
+
+      if (cand.preferMain) {
+        const mainRes = await requestMainWorldFetch(cand.url, signal, FETCH_TIMEOUT_MS);
+        if (signal?.aborted) throw new Error('Aborted');
+        if (mainRes.ok && mainRes.body) {
+          const cues = parseCaptionBody(mainRes.body);
+          if (cues.length > 0) return cues;
+        }
+      }
+
       try {
-        const res = await fetchWithCombinedTimeout(cand.url, {}, signal, FETCH_TIMEOUT_MS);
+        const res = await fetchWithCombinedTimeout(
+          cand.url,
+          { credentials: 'include' },
+          signal,
+          FETCH_TIMEOUT_MS
+        );
         if (res.ok) {
           const text = await res.text();
-          if (text && text.trim().startsWith('{')) {
-            const json = JSON.parse(text);
-            const cues = parseJson3Cues(json);
-            if (cues.length > 0) return cues;
-          } else if (text && text.trim().startsWith('<')) {
-            const xmlCues = parseXmlCues(text);
-            if (xmlCues.length > 0) return xmlCues;
-          } else {
-            gotEmpty200 = true;
-          }
+          const cues = parseCaptionBody(text);
+          if (cues.length > 0) return cues;
         }
       } catch (err) {
         if (signal?.aborted) throw err;
         // Timeout or transient error — try next candidate
-      }
-    }
-
-    // Only attempt XML fallback if we didn't already get an empty 200 on the same base track
-    if (!gotEmpty200) {
-      try {
-        const xmlRes = await fetchWithCombinedTimeout(base, {}, signal, FETCH_TIMEOUT_MS);
-        if (xmlRes.ok) {
-          const xmlText = await xmlRes.text();
-          return parseXmlCues(xmlText);
-        }
-      } catch (err) {
-        if (signal?.aborted) throw err;
       }
     }
 
@@ -902,6 +1342,7 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
     );
 
     lastError = '';
+    lastFailedAt = 0;
     livePreview = null;
     lastLivePreviewText = '';
     disconnectLiveCaptionObserver();
@@ -926,7 +1367,7 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
     return (async () => {
       for (let i = 0; i < remainingChunks.length; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 16));
-        if (signal.aborted) return;
+        if (signal.aborted || !isActiveAndUnpaused()) return;
         const batch = remainingChunks[i];
         cachedCues = cachedCues.concat(batch);
         const stillPartial = i < remainingChunks.length - 1;
@@ -1008,39 +1449,41 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
     startLiveCaptionObserver();
 
     try {
-      let tracks = forceReloadTracks ? [] : cachedTracks;
+      let tracks = forceReloadTracks || currentVideoId !== videoId ? [] : cachedTracks;
       let title = getCleanVideoTitle();
       let liveTimedtextUrls = getIsolatedLiveTimedtextUrls(videoId);
       let capturedPayloads = [];
+      let capturedTranscript = '';
 
-      if (tracks.length === 0 || currentVideoId !== videoId) {
-        // 1. Fast path: read in-RAM YouTube player response + already-captured timedtext from MAIN world
-        const mainData = await requestMainWorldPlayerData(videoId, MAIN_WORLD_TIMEOUT_MS);
-        if (signal.aborted) return;
+      // Always refresh MAIN-world snapshot (capturedPayloads, liveTimedtextUrls, capturedTranscript)
+      const mainData = await requestMainWorldPlayerData(videoId, MAIN_WORLD_TIMEOUT_MS);
+      if (signal.aborted || !isActiveAndUnpaused()) return;
 
-        if (mainData) {
-          if (Array.isArray(mainData.liveTimedtextUrls) && mainData.liveTimedtextUrls.length > 0) {
-            liveTimedtextUrls = mainData.liveTimedtextUrls;
-          }
-          if (Array.isArray(mainData.capturedPayloads) && mainData.capturedPayloads.length > 0) {
-            capturedPayloads = mainData.capturedPayloads;
-          }
-          if (Array.isArray(mainData.captionTracks) && mainData.captionTracks.length > 0) {
-            tracks = normalizeTracks(mainData.captionTracks);
-            if (mainData.title) title = mainData.title;
-          }
+      if (mainData) {
+        if (Array.isArray(mainData.liveTimedtextUrls) && mainData.liveTimedtextUrls.length > 0) {
+          liveTimedtextUrls = mainData.liveTimedtextUrls;
         }
+        if (Array.isArray(mainData.capturedPayloads) && mainData.capturedPayloads.length > 0) {
+          capturedPayloads = mainData.capturedPayloads;
+        }
+        if (typeof mainData.capturedTranscript === 'string' && mainData.capturedTranscript) {
+          capturedTranscript = mainData.capturedTranscript;
+        }
+        if (tracks.length === 0 && Array.isArray(mainData.captionTracks) && mainData.captionTracks.length > 0) {
+          tracks = normalizeTracks(mainData.captionTracks);
+        }
+        if (mainData.title) title = mainData.title;
+      }
 
+      if (tracks.length === 0) {
         // 2. Fallback: inline <script> ytInitialPlayerResponse (only if videoId matches)
-        if (tracks.length === 0) {
-          const inlineResp = getInlinePlayerResponse(videoId);
-          if (inlineResp) {
-            tracks = normalizeTracks(
-              inlineResp?.captions?.playerCaptionsTracklistRenderer?.captionTracks || []
-            );
-            title =
-              String(inlineResp?.videoDetails?.title || '').trim().slice(0, 140) || title;
-          }
+        const inlineResp = getInlinePlayerResponse(videoId);
+        if (inlineResp) {
+          tracks = normalizeTracks(
+            inlineResp?.captions?.playerCaptionsTracklistRenderer?.captionTracks || []
+          );
+          title =
+            String(inlineResp?.videoDetails?.title || '').trim().slice(0, 140) || title;
         }
 
         // 3. Last resort: same-origin watch HTML fetch with strict 5s timeout
@@ -1065,17 +1508,17 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
                 String(parsed?.videoDetails?.title || '').trim().slice(0, 140) || title;
             }
           } catch (err) {
-            if (signal.aborted) return;
+            if (signal.aborted || !isActiveAndUnpaused()) return;
           }
         }
 
-        if (signal.aborted) return;
+        if (signal.aborted || !isActiveAndUnpaused()) return;
       }
 
       currentVideoId = videoId;
       currentTitle = title;
       cachedTracks = tracks;
-      const serializableTracks = tracks.map(({ key, languageCode, label, isAuto }) => ({
+      let serializableTracks = tracks.map(({ key, languageCode, label, isAuto }) => ({
         key,
         languageCode,
         label,
@@ -1083,57 +1526,82 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
       }));
 
       const selectedTrack = pickBestTrack(tracks, preferredTrackKey);
-      if (!selectedTrack) {
-        activeTrackKey = '';
-        cachedCues = [];
-        isPartial = false;
-        totalCount = 0;
-        lastError = 'NO_CAPTIONS';
-        disconnectLiveCaptionObserver();
-        emit({
-          type: 'BATTLE_YT_TRANSCRIPT',
-          videoId,
-          title,
-          tracks: [],
-          activeTrackKey: '',
-          cues: [],
-          isPartial: false,
-          totalCount: 0,
-          error: 'NO_CAPTIONS',
-        });
-        return;
-      }
-
-      activeTrackKey = selectedTrack.key;
-      loadingTrackKey = selectedTrack.key;
-
-      // Layer 1 fast path: use any already-captured valid `/api/timedtext` body from MAIN world (0ms!)
       let allCues = [];
-      const alreadyCaptured = pickCapturedPayload(capturedPayloads, selectedTrack);
-      if (alreadyCaptured) {
-        allCues = parseCaptionBody(alreadyCaptured.body);
+
+      if (selectedTrack) {
+        activeTrackKey = selectedTrack.key;
+        loadingTrackKey = selectedTrack.key;
+
+        // Layer 1a: use any already-captured valid `/api/timedtext` body from MAIN world (0ms!)
+        const alreadyCaptured = pickCapturedPayload(capturedPayloads, selectedTrack);
+        if (alreadyCaptured) {
+          allCues = parseCaptionBody(alreadyCaptured.body);
+        }
+
+        // Layer 1b: try fetching using live URL (with `pot` token) or baseUrl
+        if (allCues.length === 0) {
+          const matchedLiveUrl = findMatchingLiveTimedtextUrl(
+            liveTimedtextUrls,
+            selectedTrack,
+            videoId,
+            { allowAnyFallback: !preferredTrackKey }
+          );
+          allCues = await fetchTrackCues(selectedTrack, matchedLiveUrl, signal);
+          if (signal.aborted || !isActiveAndUnpaused()) return;
+        }
+
+        // Layer 2: Ask MAIN world to trigger/reload YouTube's captions module / CC
+        if (allCues.length === 0 && tracks.length > 0) {
+          const captured = await waitForMainWorldCapture(videoId, selectedTrack, signal, 4000);
+          if (signal.aborted || !isActiveAndUnpaused()) return;
+          setTimeout(() => {
+            postToMainWorld({ type: 'RESTORE_CAPTIONS_STATE', videoId });
+          }, 100);
+          if (Array.isArray(captured?.cues) && captured.cues.length > 0) {
+            allCues = captured.cues;
+          } else if (captured?.body) {
+            allCues = parseCaptionBody(captured.body);
+          }
+        }
+      } else {
+        activeTrackKey = '';
       }
 
-      // Layer 1b: try fetching using live URL (with `pot` token) or baseUrl
+      // Layer 3: InnerTube `/youtubei/v1/get_transcript` or native Transcript Panel DOM fallback
       if (allCues.length === 0) {
-        const matchedLiveUrl = findMatchingLiveTimedtextUrl(
-          liveTimedtextUrls,
-          selectedTrack,
-          videoId
-        );
-        allCues = await fetchTrackCues(selectedTrack, matchedLiveUrl, signal);
-        if (signal.aborted) return;
-      }
-
-      // Layer 2: Ask MAIN world to trigger YouTube's captions module / CC briefly so YouTube generates a valid `pot` token
-      if (allCues.length === 0 && tracks.length > 0) {
-        const captured = await waitForMainWorldCapture(videoId, selectedTrack, signal, 3500);
-        if (signal.aborted) return;
-        setTimeout(() => {
-          postToMainWorld({ type: 'RESTORE_CAPTIONS_STATE', videoId });
-        }, 100);
-        if (captured?.body) {
-          allCues = parseCaptionBody(captured.body);
+        if (capturedTranscript) {
+          allCues = parseInnerTubeTranscriptCues(capturedTranscript);
+        }
+        if (allCues.length === 0) {
+          const fallbackRes = await requestMainWorldTranscriptFallback(videoId, signal, 4500);
+          if (signal.aborted || !isActiveAndUnpaused()) return;
+          if (fallbackRes.ok) {
+            if (fallbackRes.kind === 'innertube' && fallbackRes.body) {
+              allCues = parseInnerTubeTranscriptCues(fallbackRes.body);
+            } else if (fallbackRes.kind === 'dom' && fallbackRes.segments.length > 0) {
+              allCues = parseDomTranscriptSegments(fallbackRes.segments);
+            }
+          }
+        }
+        if (allCues.length > 0 && tracks.length === 0) {
+          const syntheticTrack = {
+            key: 'default',
+            languageCode: 'en',
+            label: 'Transcript',
+            isAuto: false,
+            baseUrl: '',
+          };
+          tracks = [syntheticTrack];
+          cachedTracks = tracks;
+          activeTrackKey = syntheticTrack.key;
+          serializableTracks = [
+            {
+              key: syntheticTrack.key,
+              languageCode: syntheticTrack.languageCode,
+              label: syntheticTrack.label,
+              isAuto: syntheticTrack.isAuto,
+            },
+          ];
         }
       }
 
@@ -1142,6 +1610,7 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
         isPartial = false;
         totalCount = 0;
         lastError = 'NO_CAPTIONS';
+        lastFailedAt = Date.now();
         disconnectLiveCaptionObserver();
         emit({
           type: 'BATTLE_YT_TRANSCRIPT',
@@ -1177,6 +1646,7 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
     } catch (err) {
       if (err?.name === 'AbortError' || signal.aborted) return;
       lastError = 'FETCH_FAILED';
+      lastFailedAt = Date.now();
       disconnectLiveCaptionObserver();
       emit({
         type: 'BATTLE_YT_TRANSCRIPT',
@@ -1205,8 +1675,11 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
   }
 
   function start({ force = false } = {}) {
+    if (!isActiveAndUnpaused()) return;
     const vid = getYouTubeVideoId();
-    if (!vid || !isActiveAndUnpaused()) return;
+    if (!vid) return;
+    attachBridgeListeners();
+    activateMainWorld();
     attachVideoListeners();
 
     // Never cancel & restart an identical in-flight fetch!
@@ -1214,7 +1687,9 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
       return;
     }
 
-    if (force || vid !== currentVideoId || (cachedCues.length === 0 && !lastError)) {
+    const canRetryAfterError =
+      lastError && cachedCues.length === 0 && Date.now() - lastFailedAt > RETRY_AFTER_ERROR_MS;
+    if (force || vid !== currentVideoId || (cachedCues.length === 0 && (!lastError || canRetryAfterError))) {
       restoreSlowReplay();
       abLoop = null;
       loadCaptions(vid, '', force);
@@ -1227,6 +1702,9 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
   }
 
   function handleControl(msg) {
+    if (!isActiveAndUnpaused()) {
+      return { ok: false, error: 'BATTLE_INACTIVE' };
+    }
     const v = findVideoElement();
     const action = msg?.action;
 
@@ -1238,6 +1716,7 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
           postToMainWorld({
             type: 'REQUEST_SWITCH_TRACK',
             languageCode: trackObj.languageCode,
+            kind: trackObj.isAuto ? 'asr' : '',
           });
         }
         loadCaptions(vid, String(msg.trackKey), false);
@@ -1314,7 +1793,10 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
   }
 
   function onNavigate() {
-    cancel();
+    cancelTranscriptFetch();
+    restoreSlowReplay();
+    abLoop = null;
+    detachVideoListeners();
     const vid = getYouTubeVideoId();
     currentVideoId = '';
     cachedTracks = [];
@@ -1325,14 +1807,28 @@ export function createYouTubeBridge({ isActiveAndUnpaused, sendMessage }) {
     lastLivePreviewText = '';
     activeTrackKey = '';
     lastError = '';
+    lastFailedAt = 0;
     if (vid && isActiveAndUnpaused()) {
       start({ force: true });
+    } else {
+      detachBridgeListeners();
+      deactivateMainWorld();
     }
   }
 
-  document.addEventListener('play', onDocumentVideoPlay, true);
-  window.addEventListener('yt-navigate-finish', onNavigate);
-  window.addEventListener('popstate', onNavigate);
+  function onFullscreenChange() {
+    if (!isActiveAndUnpaused() || !isYouTubeWatchPage()) return;
+    attachVideoListeners();
+    if (cachedCues.length === 0) {
+      disconnectLiveCaptionObserver();
+      startLiveCaptionObserver();
+      emitLivePreviewIfNeeded(true);
+      if (!isLoadingCaptions && getYouTubeVideoId()) {
+        start();
+      }
+    }
+    emitPlaybackState(true);
+  }
 
   return {
     start,

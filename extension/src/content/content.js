@@ -41,6 +41,59 @@ function normalizeHostname(rawUrlOrHost) {
   }
 }
 
+const NON_YT_VIDEO_HOSTS = [
+  'vimeo.com',
+  'netflix.com',
+  'coursera.org',
+  'udemy.com',
+  'twitch.tv',
+  'bilibili.com',
+  'dailymotion.com',
+  'ted.com',
+  'tiktok.com',
+  'loom.com',
+  'wistia.com',
+  'disneyplus.com',
+  'primevideo.com',
+  'max.com',
+  'hulu.com',
+  'iq.com',
+  'wetv.vip',
+  'fptplay.vn',
+  'vieon.vn',
+];
+
+function hostnameMatchesDomain(host, domain) {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function detectUnsupportedVideoPage() {
+  if (isYouTubeWatchPage()) return false;
+  const host = String(window.location.hostname || '').trim().toLowerCase();
+  if (host) {
+    if (NON_YT_VIDEO_HOSTS.some((d) => hostnameMatchesDomain(host, d))) {
+      return true;
+    }
+    if (hostnameMatchesDomain(host, 'facebook.com')) {
+      const path = String(window.location.pathname || '').toLowerCase();
+      if (/^\/(watch|reel|videos)(\/|$)|\/videos(\/|$)/.test(path)) {
+        return true;
+      }
+    }
+  }
+  const videos = document.querySelectorAll('video');
+  for (const v of videos) {
+    if (v.readyState > 0 || Boolean(v.currentSrc || v.src)) {
+      return true;
+    }
+    const rect = v.getBoundingClientRect();
+    if (rect.width >= 200 && rect.height >= 120) {
+      return true;
+    }
+  }
+  return false;
+}
+
 (function initNoteWordsContentScript() {
   if (window.__NOTEWORDS_CONTENT_LOADED__) return;
   window.__NOTEWORDS_CONTENT_LOADED__ = true;
@@ -549,6 +602,15 @@ function normalizeHostname(rawUrlOrHost) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (!message?.type) return false;
 
+      if (message.type === 'BATTLE_GET_PAGE_META') {
+        sendResponse({
+          ok: true,
+          isYouTube: isYouTubeWatchPage(),
+          hasUnsupportedVideo: detectUnsupportedVideoPage(),
+        });
+        return false;
+      }
+
       if (message.type === 'BATTLE_STATE_SYNC') {
         applyBattleState(message.active, message.paused);
         sendResponse({ ok: true });
@@ -556,6 +618,10 @@ function normalizeHostname(rawUrlOrHost) {
       }
 
       if (message.type === 'BATTLE_RESCAN_PAGE') {
+        if (!message.forceActivate && !battleActive) {
+          sendResponse({ ok: false, reason: 'INACTIVE' });
+          return false;
+        }
         if (message.forceActivate) {
           battleActive = true;
           battlePaused = Boolean(message.paused);
@@ -564,11 +630,17 @@ function normalizeHostname(rawUrlOrHost) {
           sendResponse({ ok: false, reason: 'PAUSED' });
           return false;
         }
+        if (!isBattleLive()) {
+          sendResponse({ ok: false, reason: 'INACTIVE' });
+          return false;
+        }
         if (isYouTubeWatchPage()) {
+          articleScanner.cancel();
           youtubeBridge.start({ force: true });
           sendResponse({ ok: true, mode: 'video', started: true });
           return false;
         }
+        youtubeBridge.cancel();
         articleScanner.start({ force: true });
         sendResponse({ ok: true, mode: 'article', started: true });
         return false;
@@ -598,10 +670,14 @@ function normalizeHostname(rawUrlOrHost) {
       }
 
       if (message.type === 'BATTLE_YT_START_NOW') {
+        if (message.paused === true) {
+          battlePaused = true;
+        }
         if (!battlePaused) {
           battleActive = true;
         }
         if (isBattleLive() && isYouTubeWatchPage()) {
+          articleScanner.cancel();
           youtubeBridge.start();
         }
         sendResponse({ ok: true, snapshot: youtubeBridge.getSnapshot() });
@@ -775,10 +851,15 @@ function normalizeHostname(rawUrlOrHost) {
   window.addEventListener('pagehide', () => cancelPageBattleWork('pagehide'));
   window.addEventListener('beforeunload', () => cancelPageBattleWork('beforeunload'));
   window.addEventListener('popstate', () => {
+    if (!battleActive) return;
     cancelPageBattleWork('popstate');
-    if (isBattleLive() && !isYouTubeWatchPage()) {
-      articleScanner.start({ force: true });
+    if (isBattleLive()) {
+      applyBattleState(battleActive, battlePaused);
     }
+  });
+  window.addEventListener('yt-navigate-finish', () => {
+    if (!isBattleLive()) return;
+    applyBattleState(battleActive, battlePaused);
   });
   window.addEventListener('hashchange', () => {
     if (isBattleLive() && !isYouTubeWatchPage()) {

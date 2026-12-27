@@ -41,7 +41,7 @@ export default function BattleHeader({
   const tabTitle = String(activeTab?.title || '').trim() || host || t.tabUntitled;
 
   const statusDotClass = restricted
-    ? 'bg-stone-400'
+    ? 'bg-zinc-400'
     : paused
       ? 'bg-amber-500'
       : 'bg-emerald-500';
@@ -52,34 +52,32 @@ export default function BattleHeader({
       : t.tabLiveStatus;
 
   return (
-    <header className="sticky top-0 z-20 border-b border-stone-200/90 bg-[#FAF8F4]/98 px-3 pt-2.5 pb-2 backdrop-blur-xs">
+    <header className="sticky top-0 z-20 border-b border-zinc-200/80 bg-[#F7F7F5] px-3 pt-2.5 pb-2">
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <img
             src="/icons/icon48.png"
             alt="NoteWords"
-            className="h-7 w-7 shrink-0 rounded-lg shadow-xs"
+            className="h-6 w-6 shrink-0 rounded-lg"
           />
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <span className="nw-headword truncate text-sm font-bold text-stone-900">
-                {t.title}
-              </span>
-              <span
-                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-                  isVideo
-                    ? 'bg-rose-50 text-rose-700 ring-1 ring-rose-200'
-                    : 'bg-blue-50 text-blue-700 ring-1 ring-blue-200'
-                }`}
-              >
-                {isVideo ? (
-                  <Video className="h-2.5 w-2.5" aria-hidden="true" />
-                ) : (
-                  <BookOpen className="h-2.5 w-2.5" aria-hidden="true" />
-                )}
-                {isVideo ? t.modeVideo : t.modeArticle}
-              </span>
-            </div>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-zinc-900">
+              {t.title}
+            </span>
+            <span
+              className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap ${
+                isVideo
+                  ? 'border-rose-200/80 bg-rose-50 text-rose-700'
+                  : 'border-blue-200/80 bg-blue-50 text-blue-700'
+              }`}
+            >
+              {isVideo ? (
+                <Video className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              {isVideo ? t.modeVideo : t.modeArticle}
+            </span>
           </div>
         </div>
 
@@ -90,11 +88,11 @@ export default function BattleHeader({
             disabled={undoCount === 0}
             title={t.undoTooltip(undoCount, MAX_UNDO_DEPTH)}
             aria-label={t.undoTooltip(undoCount, MAX_UNDO_DEPTH)}
-            className="relative inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-stone-200 bg-white text-stone-700 transition-colors hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-blue-700"
+            className="relative inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-zinc-200/80 bg-white text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700"
           >
             <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
             {undoCount > 0 && (
-              <span className="nw-tabular absolute -right-1 -top-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-blue-700 px-0.5 text-[9px] font-bold text-white">
+              <span className="nw-tabular absolute -right-1 -top-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-blue-700 px-0.5 text-[9px] font-semibold text-white">
                 {undoCount}
               </span>
             )}
@@ -106,11 +104,11 @@ export default function BattleHeader({
             disabled={redoCount === 0}
             title={t.redoTooltip(redoCount, MAX_UNDO_DEPTH)}
             aria-label={t.redoTooltip(redoCount, MAX_UNDO_DEPTH)}
-            className="relative inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-stone-200 bg-white text-stone-700 transition-colors hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-blue-700"
+            className="relative inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-zinc-200/80 bg-white text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700"
           >
             <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
             {redoCount > 0 && (
-              <span className="nw-tabular absolute -right-1 -top-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-stone-700 px-0.5 text-[9px] font-bold text-white">
+              <span className="nw-tabular absolute -right-1 -top-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-zinc-700 px-0.5 text-[9px] font-semibold text-white">
                 {redoCount}
               </span>
             )}
@@ -121,29 +119,29 @@ export default function BattleHeader({
             onClick={onTogglePause}
             aria-pressed={paused}
             title={paused ? t.resumeBtn : t.pauseBtn}
-            className={`ml-0.5 inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] font-bold transition-colors focus-visible:outline-2 focus-visible:outline-blue-700 ${
+            className={`ml-0.5 inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-700 ${
               paused
-                ? 'border-amber-400 bg-amber-100 text-amber-900 hover:bg-amber-200/80'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                : 'border-emerald-200/80 bg-emerald-50/75 text-emerald-800 hover:bg-emerald-100/80'
             }`}
           >
             {paused ? (
-              <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+              <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
             ) : (
-              <Pause className="h-3 w-3 fill-current" aria-hidden="true" />
+              <Pause className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
             )}
             <span>{paused ? t.resumeBtn : t.pauseBtn}</span>
           </button>
         </div>
       </div>
 
-      {/* Active Tab Context Strip */}
+      {/* Lightweight inline active-tab context strip */}
       <div
         title={`${statusTitle} · ${tabTitle}`}
-        className="mt-2 flex items-center gap-1.5 rounded-lg border border-stone-200/80 bg-white/90 px-2 py-1 text-[11px]"
+        className="mt-1.5 flex min-w-0 items-center gap-1.5 px-0.5 text-[11px] leading-4 text-zinc-600"
       >
         <span
-          className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass}`}
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass}`}
           aria-label={statusTitle}
         />
         {showFavicon ? (
@@ -154,23 +152,23 @@ export default function BattleHeader({
             className="h-3.5 w-3.5 shrink-0 rounded-xs object-contain"
           />
         ) : restricted ? (
-          <Lock className="h-3 w-3 shrink-0 text-stone-400" aria-hidden="true" />
+          <Lock className="h-3.5 w-3.5 shrink-0 text-zinc-500" aria-hidden="true" />
         ) : isVideo ? (
-          <Video className="h-3 w-3 shrink-0 text-rose-500" aria-hidden="true" />
+          <Video className="h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
         ) : (
-          <Globe className="h-3 w-3 shrink-0 text-stone-400" aria-hidden="true" />
+          <Globe className="h-3.5 w-3.5 shrink-0 text-zinc-500" aria-hidden="true" />
         )}
         {host ? (
-          <span className="shrink-0 font-semibold text-stone-700">{host}</span>
+          <span className="shrink-0 font-medium text-zinc-800">{host}</span>
         ) : restricted ? (
-          <span className="shrink-0 font-semibold text-stone-500">
+          <span className="shrink-0 font-medium text-zinc-600">
             {t.tabRestrictedLabel}
           </span>
         ) : null}
-        <span className="text-stone-300" aria-hidden="true">
+        <span className="text-zinc-400" aria-hidden="true">
           ·
         </span>
-        <span className="min-w-0 flex-1 truncate text-stone-600">{tabTitle}</span>
+        <span className="min-w-0 flex-1 truncate text-zinc-600">{tabTitle}</span>
       </div>
     </header>
   );

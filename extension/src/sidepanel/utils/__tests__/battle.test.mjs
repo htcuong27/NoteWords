@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import {
   MAX_UNDO_DEPTH,
@@ -8,16 +12,13 @@ import {
   stepUndo,
   stepRedo,
 } from '../undoStack.js';
-import {
-  buildZeroCostPassage,
-  computePassageWordRating,
-  getMinHiddenChars,
-  validateAiPassage,
-} from '../clozePassage.js';
 import { detectContextPhrase } from '../../../background/battleAnalyzer.js';
 import {
+  cleanSelectedPhrase,
+  computeHoverTooltipPosition,
   computeTranscriptRenderWindow,
   mergeTranscriptChunk,
+  shouldEnableHoverLookup,
 } from '../transcriptStream.js';
 import { extractPhraseAroundWord } from '../../../content/contextExtractor.js';
 import {
@@ -25,6 +26,16 @@ import {
   findMatchesInText,
   shouldSkipHighlightWord,
 } from '../../../content/webHighlighter.js';
+import {
+  createYouTubeBridge,
+  findMatchingLiveTimedtextUrl,
+  getYouTubeVideoId,
+  parseDomTranscriptSegments,
+  parseInnerTubeTranscriptCues,
+  parseJson3Cues,
+  parseTimestampToSeconds,
+  parseWebVttCues,
+} from '../../../content/youtubeBridge.js';
 
 test('undoStack enforces MAX_UNDO_DEPTH of 3 and supports undo/redo cleanly', () => {
   assert.equal(MAX_UNDO_DEPTH, 3);
@@ -101,74 +112,6 @@ test('detectContextPhrase detects idioms, phrasal verbs, and rejects plain words
     'The economy proved remarkably resilient last quarter.'
   );
   assert.equal(none, null);
-});
-
-test('getMinHiddenChars enforces Leave-2-Hidden guard', () => {
-  assert.equal(getMinHiddenChars(0), 0);
-  assert.equal(getMinHiddenChars(1), 0);
-  assert.equal(getMinHiddenChars(2), 1);
-  assert.equal(getMinHiddenChars(3), 1);
-  assert.equal(getMinHiddenChars(4), 2);
-  assert.equal(getMinHiddenChars(8), 2);
-});
-
-test('buildZeroCostPassage masks inflected words and preserves timestamps', () => {
-  const passage = buildZeroCostPassage([
-    {
-      id: 'w1',
-      word: 'mitigate',
-      meaning: 'giảm nhẹ',
-      context: 'New rules mitigated the financial risk.',
-      sourceType: 'video',
-      timestampSec: 124,
-    },
-    {
-      id: 'w2',
-      word: 'resilient',
-      meaning: 'bền bỉ',
-      context: '',
-    },
-  ]);
-
-  assert.equal(passage.source, 'zero-cost');
-  assert.ok(passage.text.includes('{{0}}'));
-  assert.ok(passage.text.includes('{{1}}'));
-  assert.equal(passage.slots[0].surfaceForm, 'mitigated');
-  assert.equal(passage.slots[0].timestampSec, 124);
-  assert.equal(passage.slots[1].surfaceForm, 'resilient');
-});
-
-test('validateAiPassage validates placeholders and rejects missing/duplicate tokens', () => {
-  const words = [
-    { id: '1', word: 'bolster', meaning: 'củng cố' },
-    { id: '2', word: 'resilient', meaning: 'bền bỉ' },
-  ];
-
-  const valid = validateAiPassage(
-    {
-      passage: 'Reforms {{0}} the economy and make it more {{1}}.',
-      translation: 'Cải cách củng cố nền kinh tế và giúp nó bền bỉ hơn.',
-      blanks: [
-        { index: 0, word: 'bolster', surfaceForm: 'bolster', hint: 'tăng cường' },
-        { index: 1, word: 'resilient', surfaceForm: 'resilient', hint: 'kiên cường' },
-      ],
-    },
-    words
-  );
-  assert.equal(valid.valid, true);
-  assert.equal(valid.passage.slots.length, 2);
-
-  const missing = validateAiPassage({ passage: 'Only {{0}} is here.' }, words);
-  assert.equal(missing.valid, false);
-  assert.ok(missing.errors.length > 0);
-});
-
-test('computePassageWordRating maps attempts, hints, and gaveUp to SM-2 ratings', () => {
-  assert.equal(computePassageWordRating({ gaveUp: true }), 1);
-  assert.equal(computePassageWordRating({ wrongAttempts: 1, hintsUsed: 0 }), 3);
-  assert.equal(computePassageWordRating({ wrongAttempts: 0, hintsUsed: 2 }), 3);
-  assert.equal(computePassageWordRating({ wrongAttempts: 0, hintsUsed: 1 }), 4);
-  assert.equal(computePassageWordRating({ wrongAttempts: 0, hintsUsed: 0 }), 5);
 });
 
 test('mergeTranscriptChunk deduplicates and sorts priority-first chunks chronologically', () => {
@@ -306,4 +249,586 @@ test('findMatchesInText always prioritizes multi-word phrases over contained sin
       { text: 'take', word: 'take' },
     ]
   );
+});
+
+test('getYouTubeVideoId supports /watch, /live, /shorts, m.youtube.com, and rejects invalid URLs', () => {
+  assert.equal(getYouTubeVideoId('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s'), 'dQw4w9WgXcQ');
+  assert.equal(getYouTubeVideoId('https://m.youtube.com/watch?v=abcDEF_1234'), 'abcDEF_1234');
+  assert.equal(getYouTubeVideoId('https://youtube.com/live/LiveId12345?feature=share'), 'LiveId12345');
+  assert.equal(getYouTubeVideoId('https://www.youtube.com/shorts/ShortID-99'), 'ShortID-99');
+  assert.equal(getYouTubeVideoId('https://www.youtube.com/results?search_query=test'), '');
+  assert.equal(getYouTubeVideoId('https://example.com/watch?v=dQw4w9WgXcQ'), '');
+  assert.equal(getYouTubeVideoId('not-a-url'), '');
+});
+
+test('parseTimestampToSeconds parses MM:SS and HH:MM:SS cleanly', () => {
+  assert.equal(parseTimestampToSeconds('0:05'), 5);
+  assert.equal(parseTimestampToSeconds('02:30'), 150);
+  assert.equal(parseTimestampToSeconds('1:02:03.500'), 3723.5);
+  assert.equal(parseTimestampToSeconds('00:01:02,250'), 62.25);
+  assert.ok(Number.isNaN(parseTimestampToSeconds('')));
+  assert.ok(Number.isNaN(parseTimestampToSeconds('invalid')));
+});
+
+test('parseJson3Cues and parseWebVttCues extract normalized cues and clamp overlaps', () => {
+  const json3Cues = parseJson3Cues({
+    events: [
+      { tStartMs: 0, dDurationMs: 4000, segs: [{ utf8: 'Hello ' }, { utf8: 'world\n' }] },
+      { tStartMs: 2500, dDurationMs: 2000, segs: [{ utf8: 'Second line' }] },
+    ],
+  });
+  assert.equal(json3Cues.length, 2);
+  assert.equal(json3Cues[0].text, 'Hello world');
+  assert.equal(json3Cues[0].endSec, 2.5);
+  assert.equal(json3Cues[1].startSec, 2.5);
+
+  const vttCues = parseWebVttCues(`WEBVTT
+
+1
+00:00:01.000 --> 00:00:03.500
+<c>First</c> cue line
+
+00:04.000 --> 00:06.200
+Second cue
+continued
+`);
+  assert.equal(vttCues.length, 2);
+  assert.equal(vttCues[0].startSec, 1);
+  assert.equal(vttCues[0].text, 'First cue line');
+  assert.equal(vttCues[1].startSec, 4);
+  assert.equal(vttCues[1].text, 'Second cue continued');
+});
+
+test('parseInnerTubeTranscriptCues supports legacy and modern segment renderers', () => {
+  const payload = {
+    actions: [
+      {
+        updateEngagementPanelAction: {
+          content: {
+            transcriptRenderer: {
+              content: {
+                transcriptSearchPanelRenderer: {
+                  body: {
+                    transcriptSegmentListRenderer: {
+                      initialSegments: [
+                        {
+                          transcriptSegmentRenderer: {
+                            startMs: '1000',
+                            endMs: '4500',
+                            snippet: { runs: [{ text: 'Legacy ' }, { text: 'segment' }] },
+                          },
+                        },
+                        {
+                          transcriptSegmentViewModel: {
+                            timestamp: { content: '0:04' },
+                            snippet: { content: 'Modern view model' },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    ],
+  };
+
+  const cues = parseInnerTubeTranscriptCues(payload);
+  assert.equal(cues.length, 2);
+  assert.equal(cues[0].text, 'Legacy segment');
+  assert.equal(cues[0].startSec, 1);
+  assert.equal(cues[0].endSec, 4);
+  assert.equal(cues[1].text, 'Modern view model');
+  assert.equal(cues[1].startSec, 4);
+});
+
+test('parseDomTranscriptSegments converts raw DOM rows into chronological cues', () => {
+  const cues = parseDomTranscriptSegments([
+    { timestamp: '0:00', text: 'Intro line' },
+    { timestamp: '0:02', text: 'Next line' },
+    { timestamp: '', text: '' },
+  ]);
+  assert.equal(cues.length, 2);
+  assert.equal(cues[0].startSec, 0);
+  assert.equal(cues[0].endSec, 2);
+  assert.equal(cues[1].startSec, 2);
+  assert.equal(cues[1].text, 'Next line');
+});
+
+test('findMatchingLiveTimedtextUrl applies exact, prefix, and allowAnyFallback matching', () => {
+  const urls = [
+    'https://www.youtube.com/api/timedtext?v=VID1234&type=list&lang=en',
+    'https://www.youtube.com/api/timedtext?v=OTHER99&lang=en&pot=wrong',
+    'https://www.youtube.com/api/timedtext?v=VID1234&lang=en-US&kind=asr&pot=us_asr',
+    'https://www.youtube.com/api/timedtext?v=VID1234&lang=vi&pot=vi_ok',
+  ];
+
+  // Exact match
+  const exact = findMatchingLiveTimedtextUrl(
+    urls,
+    { languageCode: 'en-US', isAuto: true },
+    'VID1234'
+  );
+  assert.ok(exact.includes('pot=us_asr'));
+  assert.ok(!exact.includes('fmt=json3'));
+
+  // Base language prefix fallback (en -> en-US:asr)
+  const prefix = findMatchingLiveTimedtextUrl(
+    urls,
+    { languageCode: 'en', isAuto: false },
+    'VID1234'
+  );
+  assert.ok(prefix.includes('pot=us_asr'));
+
+  // Non-matching lang without fallback returns empty
+  const noMatch = findMatchingLiveTimedtextUrl(
+    urls,
+    { languageCode: 'fr', isAuto: false },
+    'VID1234',
+    { allowAnyFallback: false }
+  );
+  assert.equal(noMatch, '');
+
+  // allowAnyFallback picks valid live URL for matching videoId (skipping type=list and wrong videoId)
+  const fallback = findMatchingLiveTimedtextUrl(
+    urls,
+    { languageCode: 'fr', isAuto: false },
+    'VID1234',
+    { allowAnyFallback: true }
+  );
+  assert.ok(fallback.includes('v=VID1234'));
+  assert.ok(!fallback.includes('type=list'));
+});
+
+test('computeHoverTooltipPosition places above word, flips near top, and clamps horizontally', () => {
+  const topPos = computeHoverTooltipPosition(
+    { left: 100, width: 60, top: 260, bottom: 280 },
+    { width: 380, height: 700 }
+  );
+  assert.equal(topPos.placement, 'top');
+  assert.equal(topPos.top, 252);
+  assert.equal(topPos.left, 12);
+
+  const flipBottom = computeHoverTooltipPosition(
+    { left: 10, width: 40, top: 40, bottom: 60 },
+    { width: 380, height: 700 }
+  );
+  assert.equal(flipBottom.placement, 'bottom');
+  assert.equal(flipBottom.top, 68);
+  assert.equal(flipBottom.left, 8);
+
+  const clampRight = computeHoverTooltipPosition(
+    { left: 340, width: 30, top: 300, bottom: 320 },
+    { width: 380, height: 700 }
+  );
+  assert.equal(clampRight.placement, 'top');
+  assert.equal(clampRight.left, 136);
+
+  // Flip to bottom when aTop is above topClearance + estimatedHeight
+  const flipForTallPopover = computeHoverTooltipPosition(
+    { left: 100, width: 40, top: 120, bottom: 140 },
+    { width: 380, height: 700 },
+    { width: 252, estimatedHeight: 120, margin: 8, topClearance: 88 }
+  );
+  assert.equal(flipForTallPopover.placement, 'bottom');
+  assert.equal(flipForTallPopover.top, 148);
+
+  // Clamp bottom when anchor is too close to viewport bottom edge
+  const clampBottom = computeHoverTooltipPosition(
+    { left: 100, width: 40, top: 100, bottom: 190 },
+    { width: 380, height: 220 },
+    { width: 252, estimatedHeight: 120, margin: 8, topClearance: 88 }
+  );
+  assert.equal(clampBottom.placement, 'bottom');
+  assert.equal(clampBottom.top, 92);
+});
+
+test('cleanSelectedPhrase trims punctuation, normalizes quotes/whitespace, and validates bounds', () => {
+  assert.equal(cleanSelectedPhrase('  “don’t   give up!”  '), "don't give up");
+  assert.equal(cleanSelectedPhrase('\u200Bresilient\uFEFF,'), 'resilient');
+  assert.equal(cleanSelectedPhrase('take a\nheavy\ttoll.'), 'take a heavy toll');
+  assert.equal(cleanSelectedPhrase('a'), '');
+  assert.equal(cleanSelectedPhrase('12345'), '');
+  assert.equal(cleanSelectedPhrase('... --- ...'), '');
+  assert.equal(cleanSelectedPhrase('x'.repeat(181)), '');
+  assert.equal(cleanSelectedPhrase('x'.repeat(180)).length, 180);
+});
+
+test('shouldEnableHoverLookup enables hover only when neither video nor Battle Mode is paused', () => {
+  assert.equal(shouldEnableHoverLookup({ isVideoPaused: false, battlePaused: false }), true);
+  assert.equal(shouldEnableHoverLookup({ isVideoPaused: true, battlePaused: false }), false);
+  assert.equal(shouldEnableHoverLookup({ isVideoPaused: false, battlePaused: true }), false);
+  assert.equal(shouldEnableHoverLookup({ isVideoPaused: true, battlePaused: true }), false);
+});
+
+function createYtMainWorldSandbox({ fetchImpl } = {}) {
+  const postedMessages = [];
+  const windowListeners = new Map();
+  const origFetchFn =
+    fetchImpl ||
+    (async () => ({
+      ok: true,
+      clone() {
+        return {
+          text: async () =>
+            JSON.stringify({
+              events: [{ tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: 'Hello caption' }] }],
+            }),
+        };
+      },
+      text: async () =>
+        JSON.stringify({
+          events: [{ tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: 'Hello caption' }] }],
+        }),
+    }));
+
+  class MockXHR {
+    open() {}
+    send() {}
+    addEventListener() {}
+  }
+  const origXhrOpen = MockXHR.prototype.open;
+  const origXhrSend = MockXHR.prototype.send;
+
+  const mockWindow = {
+    location: {
+      href: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      origin: 'https://www.youtube.com',
+    },
+    fetch: origFetchFn,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    postMessage(data) {
+      postedMessages.push(data);
+    },
+    crypto: { subtle: null },
+  };
+
+  let playerQueried = false;
+  let domQueried = false;
+
+  const mockDocument = {
+    cookie: '',
+    scripts: [],
+    fullscreenElement: null,
+    webkitFullscreenElement: null,
+    querySelector() {
+      playerQueried = true;
+      return null;
+    },
+    querySelectorAll() {
+      domQueried = true;
+      return [];
+    },
+  };
+
+  const sandbox = {
+    window: mockWindow,
+    document: mockDocument,
+    XMLHttpRequest: MockXHR,
+    URL,
+    TextDecoder,
+    TextEncoder,
+    XMLSerializer: class {},
+    AbortController,
+    performance: { getEntriesByType: () => [] },
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+
+  const __dirname = dirname(fileURLToPath(import.meta.url));
+  const scriptPath = resolve(__dirname, '../../../content/ytMainWorld.js');
+  const source = readFileSync(scriptPath, 'utf8');
+  vm.runInNewContext(source, sandbox, { filename: 'ytMainWorld.js' });
+
+  function dispatchFromBridge(payload) {
+    const fns = windowListeners.get('message');
+    if (!fns) return;
+    for (const fn of fns) {
+      fn({
+        source: mockWindow,
+        data: { source: 'notewords-yt-bridge', ...payload },
+      });
+    }
+  }
+
+  return {
+    mockWindow,
+    MockXHR,
+    origFetchFn,
+    origXhrOpen,
+    origXhrSend,
+    postedMessages,
+    dispatchFromBridge,
+    wasPlayerQueried: () => playerQueried,
+    wasDomQueried: () => domQueried,
+  };
+}
+
+test('ytMainWorld does not patch fetch/XHR or capture transcripts before SET_BATTLE_ACTIVE', async () => {
+  let fetchCalls = 0;
+  const env = createYtMainWorldSandbox({
+    fetchImpl: async (url) => {
+      fetchCalls += 1;
+      const isTranscript = String(url).includes('get_transcript');
+      const body = isTranscript
+        ? JSON.stringify({
+            transcriptSegmentRenderer: {
+              startMs: '0',
+              endMs: '1500',
+              snippet: { runs: [{ text: 'Transcript line' }] },
+            },
+          })
+        : JSON.stringify({
+            events: [{ tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: 'Caption line' }] }],
+          });
+      return {
+        ok: true,
+        clone: () => ({ text: async () => body }),
+        text: async () => body,
+      };
+    },
+  });
+
+  // 1. Strictly untouched on initial document_start load
+  assert.equal(env.mockWindow.fetch, env.origFetchFn);
+  assert.equal(env.MockXHR.prototype.open, env.origXhrOpen);
+  assert.equal(env.MockXHR.prototype.send, env.origXhrSend);
+
+  // 2. Network calls while inactive emit zero captures
+  await env.mockWindow.fetch('https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en');
+  await env.mockWindow.fetch('https://www.youtube.com/youtubei/v1/get_transcript');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    env.postedMessages.filter(
+      (m) => m.type === 'TIMEDTEXT_CAPTURED' || m.type === 'GET_TRANSCRIPT_CAPTURED'
+    ).length,
+    0
+  );
+
+  // 3. Bridge requests while inactive reply empty / ok: false without touching fetch/player/DOM
+  const callsBeforeReq = fetchCalls;
+  env.dispatchFromBridge({ type: 'REQUEST_PLAYER_DATA', reqId: 'p1', videoId: 'dQw4w9WgXcQ' });
+  env.dispatchFromBridge({
+    type: 'FETCH_TIMEDTEXT_IN_MAIN',
+    reqId: 'f1',
+    url: 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en',
+  });
+  env.dispatchFromBridge({
+    type: 'REQUEST_YT_TRANSCRIPT_FALLBACK',
+    reqId: 'b1',
+    videoId: 'dQw4w9WgXcQ',
+  });
+
+  assert.equal(fetchCalls, callsBeforeReq);
+  assert.equal(env.wasPlayerQueried(), false);
+  assert.equal(env.wasDomQueried(), false);
+
+  const playerReply = env.postedMessages.find((m) => m.type === 'PLAYER_DATA' && m.reqId === 'p1');
+  assert.ok(playerReply);
+  assert.equal(playerReply.captionTracks.length, 0);
+  assert.equal(playerReply.capturedPayloads.length, 0);
+
+  const fetchReply = env.postedMessages.find(
+    (m) => m.type === 'MAIN_FETCH_RESULT' && m.reqId === 'f1'
+  );
+  assert.ok(fetchReply);
+  assert.equal(fetchReply.ok, false);
+  assert.equal(fetchReply.body, '');
+
+  const fallbackReply = env.postedMessages.find(
+    (m) => m.type === 'YT_TRANSCRIPT_FALLBACK_RESULT' && m.reqId === 'b1'
+  );
+  assert.ok(fallbackReply);
+  assert.equal(fallbackReply.ok, false);
+
+  // 4. Activating installs hooks and captures /api/timedtext
+  env.dispatchFromBridge({ type: 'SET_BATTLE_ACTIVE', active: true });
+  assert.notEqual(env.mockWindow.fetch, env.origFetchFn);
+  assert.notEqual(env.MockXHR.prototype.open, env.origXhrOpen);
+  assert.notEqual(env.MockXHR.prototype.send, env.origXhrSend);
+
+  await env.mockWindow.fetch('https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    env.postedMessages.filter((m) => m.type === 'TIMEDTEXT_CAPTURED').length,
+    1
+  );
+
+  // 5. Deactivating restores original fetch/XHR and stops subsequent capture
+  env.dispatchFromBridge({ type: 'SET_BATTLE_ACTIVE', active: false });
+  assert.equal(env.mockWindow.fetch, env.origFetchFn);
+  assert.equal(env.MockXHR.prototype.open, env.origXhrOpen);
+  assert.equal(env.MockXHR.prototype.send, env.origXhrSend);
+
+  await env.mockWindow.fetch('https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    env.postedMessages.filter((m) => m.type === 'TIMEDTEXT_CAPTURED').length,
+    1
+  );
+});
+
+test('createYouTubeBridge attaches no listeners when inactive and cleans up on cancel', () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevPerformance = globalThis.performance;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const pendingTimers = new Set();
+  const posted = [];
+  const sent = [];
+
+  const trackedSetTimeout = (fn, ms) => {
+    const id = prevSetTimeout(() => {
+      pendingTimers.delete(id);
+      fn();
+    }, ms);
+    pendingTimers.add(id);
+    return id;
+  };
+  const trackedClearTimeout = (id) => {
+    pendingTimers.delete(id);
+    return prevClearTimeout(id);
+  };
+
+  const mockWindow = {
+    location: { href: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    postMessage(msg) {
+      posted.push(msg);
+    },
+  };
+
+  const mockDocument = {
+    title: 'Sample Video - YouTube',
+    scripts: [],
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    contains() {
+      return false;
+    },
+  };
+
+  globalThis.window = mockWindow;
+  globalThis.document = mockDocument;
+  globalThis.performance = { getEntriesByType: () => [], now: () => 0 };
+  globalThis.setTimeout = trackedSetTimeout;
+  globalThis.clearTimeout = trackedClearTimeout;
+
+  const countListeners = (map) => {
+    let total = 0;
+    for (const set of map.values()) total += set.size;
+    return total;
+  };
+
+  try {
+    let active = false;
+    const bridge = createYouTubeBridge({
+      isActiveAndUnpaused: () => active,
+      sendMessage: (msg) => sent.push(msg),
+    });
+
+    // 1. Creation attaches zero listeners
+    assert.equal(countListeners(winListeners), 0);
+    assert.equal(countListeners(docListeners), 0);
+
+    // 2. start() while inactive does nothing
+    bridge.start();
+    assert.equal(countListeners(winListeners), 0);
+    assert.equal(countListeners(docListeners), 0);
+    assert.equal(posted.length, 0);
+    assert.equal(sent.length, 0);
+
+    // 3. handleControl() while inactive refuses
+    assert.deepEqual(bridge.handleControl({ action: 'reload_captions' }), {
+      ok: false,
+      error: 'BATTLE_INACTIVE',
+    });
+
+    // 4. Activating attaches listeners and posts SET_BATTLE_ACTIVE { active: true }
+    active = true;
+    bridge.start();
+    assert.equal(winListeners.get('yt-navigate-finish')?.size ?? 0, 1);
+    assert.equal(winListeners.get('popstate')?.size ?? 0, 1);
+    assert.ok((winListeners.get('message')?.size ?? 0) >= 1);
+    assert.equal(countListeners(docListeners), 3); // play, fullscreenchange, webkitfullscreenchange
+    assert.deepEqual(posted[0], {
+      source: 'notewords-yt-bridge',
+      type: 'SET_BATTLE_ACTIVE',
+      active: true,
+    });
+
+    // 5. cancel() posts SET_BATTLE_ACTIVE { active: false } and removes all bridge listeners
+    active = false;
+    bridge.cancel();
+    assert.equal(winListeners.get('yt-navigate-finish')?.size ?? 0, 0);
+    assert.equal(winListeners.get('popstate')?.size ?? 0, 0);
+    assert.equal(countListeners(docListeners), 0);
+    assert.deepEqual(
+      posted.filter((m) => m.type === 'SET_BATTLE_ACTIVE').at(-1),
+      {
+        source: 'notewords-yt-bridge',
+        type: 'SET_BATTLE_ACTIVE',
+        active: false,
+      }
+    );
+
+    // 6. Firing events after cancel() does nothing
+    const sentBefore = sent.length;
+    const postedBefore = posted.length;
+    const remainingMsgListeners = Array.from(winListeners.get('message') || []);
+    for (const fn of remainingMsgListeners) {
+      fn({
+        source: mockWindow,
+        data: {
+          source: 'notewords-yt-main',
+          type: 'TIMEDTEXT_CAPTURED',
+          videoId: 'dQw4w9WgXcQ',
+          body: JSON.stringify({
+            events: [{ tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: 'Ignored caption' }] }],
+          }),
+        },
+      });
+    }
+    assert.equal(sent.length, sentBefore);
+    assert.equal(posted.length, postedBefore);
+  } finally {
+    for (const id of pendingTimers) prevClearTimeout(id);
+    pendingTimers.clear();
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.performance = prevPerformance;
+  }
 });

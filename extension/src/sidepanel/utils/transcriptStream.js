@@ -48,3 +48,49 @@ export function computeTranscriptRenderWindow(
     hasLater: endIdx < total,
   };
 }
+
+export function cleanSelectedPhrase(raw, { maxLength = 180 } = {}) {
+  const cleaned = String(raw || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[\u2018\u2019\u02BC\u2032\uFF07]/g, "'")
+    .replace(/\s+/g, ' ')
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+    .trim();
+  if (cleaned.length < 2 || cleaned.length > maxLength) return '';
+  if (!/\p{L}/u.test(cleaned)) return '';
+  return cleaned;
+}
+
+export function shouldEnableHoverLookup({
+  isVideoPaused = false,
+  battlePaused = false,
+} = {}) {
+  return !isVideoPaused && !battlePaused;
+}
+
+export function computeHoverTooltipPosition(
+  anchorRect,
+  viewport,
+  { width = 236, estimatedHeight = 76, margin = 8, topClearance = 88 } = {}
+) {
+  const vw = Math.max(width + margin * 2, Number(viewport?.width) || 360);
+  const vh = Number(viewport?.height) || 0;
+  const aLeft = Number(anchorRect?.left) || 0;
+  const aWidth = Number(anchorRect?.width) || 0;
+  const aTop = Number(anchorRect?.top) || 0;
+  const aBottom = Number(anchorRect?.bottom) || aTop;
+
+  const centeredLeft = aLeft + aWidth / 2 - width / 2;
+  const maxLeft = Math.max(margin, vw - width - margin);
+  const left = Math.round(Math.min(maxLeft, Math.max(margin, centeredLeft)));
+
+  const canPlaceTop = aTop >= topClearance + estimatedHeight;
+  const placement = canPlaceTop ? 'top' : 'bottom';
+  let top = placement === 'top' ? aTop - 8 : aBottom + 8;
+  if (placement === 'bottom' && vh > estimatedHeight + margin * 2) {
+    top = Math.min(vh - estimatedHeight - margin, top);
+  }
+  top = Math.round(top);
+
+  return { left, top, placement };
+}

@@ -80,7 +80,8 @@ let inflightPendingFlush = null;
 let inflightReviewFlush = null;
 
 // Ephemeral Battle Mode port registry & per-tab AbortControllers (durable flags live in chrome.storage.session)
-const battlePorts = new Set();
+const battlePorts = new Map(); // port -> { windowId: number | null, activeTabId: number | null }
+const activeBattleTabIds = new Set();
 const tabAbortControllers = new Map();
 
 function createTabAbortSignal(tabId, timeoutMs = 6000) {
@@ -116,7 +117,7 @@ function createTabAbortSignal(tabId, timeoutMs = 6000) {
 }
 
 function broadcastToBattlePorts(message) {
-  for (const port of battlePorts) {
+  for (const port of battlePorts.keys()) {
     try {
       port.postMessage(message);
     } catch {
@@ -125,32 +126,108 @@ function broadcastToBattlePorts(message) {
   }
 }
 
+async function hasLiveBattleSidePanel() {
+  if (battlePorts.size > 0) return true;
+  if (typeof chrome.runtime?.getContexts === 'function') {
+    try {
+      const contexts = await chrome.runtime.getContexts({
+        contextTypes: ['SIDE_PANEL'],
+      });
+      return Array.isArray(contexts) && contexts.length > 0;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 async function getBattleSessionState() {
+  const isLive = await hasLiveBattleSidePanel();
+  if (!isLive) {
+    if (chrome.storage?.session) {
+      chrome.storage.session
+        .set({
+          [BATTLE_STATE_ACTIVE_KEY]: false,
+          [BATTLE_STATE_PAUSED_KEY]: false,
+        })
+        .catch(() => {});
+    }
+    return { active: false, paused: false };
+  }
   if (!chrome.storage?.session) {
-    return { active: battlePorts.size > 0, paused: false };
+    return { active: true, paused: false };
   }
   try {
-    const data = await chrome.storage.session.get([
-      BATTLE_STATE_ACTIVE_KEY,
-      BATTLE_STATE_PAUSED_KEY,
-    ]);
+    const data = await chrome.storage.session.get([BATTLE_STATE_PAUSED_KEY]);
     return {
-      active: Boolean(data[BATTLE_STATE_ACTIVE_KEY]),
+      active: true,
       paused: Boolean(data[BATTLE_STATE_PAUSED_KEY]),
     };
   } catch {
-    return { active: battlePorts.size > 0, paused: false };
+    return { active: true, paused: false };
+  }
+}
+
+function isTabEligibleForBattle(tabId, windowId, tabIsActive) {
+  if (battlePorts.size === 0) return false;
+  if (tabId === undefined || tabId === null) return false;
+  if (tabIsActive === false) return false;
+  for (const entry of battlePorts.values()) {
+    if (entry.activeTabId === tabId) return true;
+    if (entry.windowId !== null && entry.windowId === windowId) return true;
+    if (entry.windowId === null && entry.activeTabId === null) return true;
+  }
+  return false;
+}
+
+async function reconcileActiveBattleTabs(pausedOverride) {
+  const nextActive = new Set();
+  for (const entry of battlePorts.values()) {
+    if (entry.activeTabId !== null && entry.activeTabId !== undefined) {
+      nextActive.add(entry.activeTabId);
+    }
+  }
+
+  const paused =
+    typeof pausedOverride === 'boolean'
+      ? pausedOverride
+      : (await getBattleSessionState()).paused;
+
+  for (const prevTabId of Array.from(activeBattleTabIds)) {
+    if (!nextActive.has(prevTabId)) {
+      activeBattleTabIds.delete(prevTabId);
+      abortTabWork(prevTabId, 'tab_deactivated');
+      chrome.tabs
+        .sendMessage(prevTabId, {
+          type: 'BATTLE_STATE_SYNC',
+          active: false,
+          paused: false,
+        })
+        .catch(() => {});
+    }
+  }
+
+  for (const tabId of nextActive) {
+    activeBattleTabIds.add(tabId);
+    chrome.tabs
+      .sendMessage(tabId, {
+        type: 'BATTLE_STATE_SYNC',
+        active: true,
+        paused,
+      })
+      .catch(() => {});
   }
 }
 
 async function syncBattleStateToTab(tabId) {
   if (tabId === undefined || tabId === null) return;
   const state = await getBattleSessionState();
+  const isActiveForTab = state.active && activeBattleTabIds.has(tabId);
   try {
     await chrome.tabs.sendMessage(tabId, {
       type: 'BATTLE_STATE_SYNC',
-      active: state.active,
-      paused: state.paused,
+      active: isActiveForTab,
+      paused: isActiveForTab ? state.paused : false,
     });
   } catch {
     // Ignore tabs where content script is unavailable
@@ -1994,6 +2071,57 @@ async function translateWordGtx(word, sheetLang = DEFAULT_SHEET_LANG) {
   return '';
 }
 
+const LOOKUP_CACHE_MAX = 300;
+const lookupWordCache = new Map();
+const lookupWordInflight = new Map();
+
+function setLookupCache(key, data) {
+  if (!key || !data) return;
+  if (lookupWordCache.has(key)) lookupWordCache.delete(key);
+  lookupWordCache.set(key, data);
+  while (lookupWordCache.size > LOOKUP_CACHE_MAX) {
+    const oldest = lookupWordCache.keys().next().value;
+    if (oldest === undefined) break;
+    lookupWordCache.delete(oldest);
+  }
+}
+
+async function findNotebookWordMatch(word) {
+  const target = String(word || '').trim().toLowerCase();
+  if (!target || !chrome.storage?.local) return null;
+  try {
+    const stored = await chrome.storage.local.get([
+      'CACHED_ALL_WORDS',
+      'CACHED_DUE_WORDS',
+    ]);
+    const lists = [
+      Array.isArray(stored.CACHED_ALL_WORDS) ? stored.CACHED_ALL_WORDS : [],
+      Array.isArray(stored.CACHED_DUE_WORDS) ? stored.CACHED_DUE_WORDS : [],
+    ];
+    for (let l = 0; l < lists.length; l += 1) {
+      const items = lists[l];
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (!item || typeof item.word !== 'string') continue;
+        if (item.word.trim().toLowerCase() !== target) continue;
+        const meaning = String(item.meaning || '').trim();
+        if (!meaning) continue;
+        return {
+          word: item.word,
+          meaning,
+          phonetic: String(item.phonetic || '').trim(),
+          partOfSpeech: String(item.partOfSpeech || '').trim(),
+          source: 'notebook',
+          inNotebook: true,
+        };
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
 async function handleLookupWord(payload) {
   const word = cleanWordText(payload?.word);
   if (!word) {
@@ -2008,87 +2136,121 @@ async function handleLookupWord(payload) {
   const lang =
     String(payload?.lang || stored.NOTE_WORD_LANG || DEFAULT_SHEET_LANG).trim() ||
     DEFAULT_SHEET_LANG;
+  const fastOnly = Boolean(payload?.fastOnly);
+  const cacheKey = `${lang.toLowerCase()}::${word.toLowerCase()}`;
 
-  if (gasUrl) {
-    const authSession = await ensureFreshAuthSession(gasUrl);
-    if (hasAuthToken(authSession)) {
-      try {
-        const response = await fetchWithTimeout(
-          gasUrl,
-          {
-            method: 'POST',
-            redirect: 'follow',
-            credentials: 'omit',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({
-              action: 'LOOKUP_WORD',
-              lang,
-              word,
-              ...buildAuthPayload(authSession),
-            }),
-          },
-          7000
-        );
-        if (response.ok) {
-          const json = await response.json();
-          if (json && json.success !== false && json.data) {
-            const gasMeaning = String(json.data.meaning || '').trim();
-            let gasPhonetic = String(json.data.phonetic || '').trim();
-            let gasPos = String(json.data.partOfSpeech || '').trim();
+  if (lookupWordCache.has(cacheKey)) {
+    const hit = lookupWordCache.get(cacheKey);
+    lookupWordCache.delete(cacheKey);
+    lookupWordCache.set(cacheKey, hit);
+    return { ok: true, data: hit };
+  }
 
-            if (!gasMeaning || (!gasPhonetic && !gasPos)) {
-              const [dmData, gtxMeaning] = await Promise.all([
-                !gasPhonetic && !gasPos
-                  ? lookupDatamuseFallback(word)
-                  : Promise.resolve(null),
-                !gasMeaning ? translateWordGtx(word, lang) : Promise.resolve(''),
-              ]);
-              if (dmData) {
-                if (!gasPhonetic && dmData.phonetic) gasPhonetic = dmData.phonetic;
-                if (!gasPos && dmData.partOfSpeech) gasPos = dmData.partOfSpeech;
-              }
-              return {
-                ok: true,
-                data: {
+  if (fastOnly) {
+    const notebookHit = await findNotebookWordMatch(word);
+    if (notebookHit) {
+      setLookupCache(cacheKey, notebookHit);
+      return { ok: true, data: notebookHit };
+    }
+  }
+
+  const inflightKey = `${fastOnly ? 'fast:' : 'full:'}${cacheKey}`;
+  if (lookupWordInflight.has(inflightKey)) {
+    return lookupWordInflight.get(inflightKey);
+  }
+
+  const task = (async () => {
+    if (!fastOnly && gasUrl) {
+      const authSession = await ensureFreshAuthSession(gasUrl);
+      if (hasAuthToken(authSession)) {
+        try {
+          const response = await fetchWithTimeout(
+            gasUrl,
+            {
+              method: 'POST',
+              redirect: 'follow',
+              credentials: 'omit',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({
+                action: 'LOOKUP_WORD',
+                lang,
+                word,
+                ...buildAuthPayload(authSession),
+              }),
+            },
+            7000
+          );
+          if (response.ok) {
+            const json = await response.json();
+            if (json && json.success !== false && json.data) {
+              const gasMeaning = String(json.data.meaning || '').trim();
+              let gasPhonetic = String(json.data.phonetic || '').trim();
+              let gasPos = String(json.data.partOfSpeech || '').trim();
+
+              if (!gasMeaning || (!gasPhonetic && !gasPos)) {
+                const [dmData, gtxMeaning] = await Promise.all([
+                  !gasPhonetic && !gasPos
+                    ? lookupDatamuseFallback(word)
+                    : Promise.resolve(null),
+                  !gasMeaning ? translateWordGtx(word, lang) : Promise.resolve(''),
+                ]);
+                if (dmData) {
+                  if (!gasPhonetic && dmData.phonetic) gasPhonetic = dmData.phonetic;
+                  if (!gasPos && dmData.partOfSpeech) gasPos = dmData.partOfSpeech;
+                }
+                const merged = {
                   word: json.data.word || word,
                   meaning: gasMeaning || gtxMeaning,
                   phonetic: gasPhonetic,
                   partOfSpeech: gasPos,
                   source: gasMeaning ? 'gas' : gtxMeaning ? 'gtx' : 'datamuse',
-                },
-              };
-            }
+                };
+                if (merged.meaning || merged.phonetic || merged.partOfSpeech) {
+                  setLookupCache(cacheKey, merged);
+                }
+                return { ok: true, data: merged };
+              }
 
-            return {
-              ok: true,
-              data: {
+              const gasResult = {
                 word: json.data.word || word,
                 meaning: gasMeaning,
                 phonetic: gasPhonetic,
                 partOfSpeech: gasPos,
                 source: 'gas',
-              },
-            };
+              };
+              setLookupCache(cacheKey, gasResult);
+              return { ok: true, data: gasResult };
+            }
           }
+        } catch {
+          // Fall through to parallel Datamuse + GTX translation fallback
         }
-      } catch {
-        // Fall through to parallel Datamuse + GTX translation fallback
       }
     }
-  }
 
-  const [fallbackData, gtxMeaning] = await Promise.all([
-    lookupDatamuseFallback(word),
-    translateWordGtx(word, lang),
-  ]);
-  return {
-    ok: true,
-    data: {
+    const [fallbackData, gtxMeaning] = await Promise.all([
+      lookupDatamuseFallback(word),
+      translateWordGtx(word, lang),
+    ]);
+    const finalData = {
       ...fallbackData,
       meaning: gtxMeaning || fallbackData.meaning || '',
       source: gtxMeaning ? 'gtx' : fallbackData.source,
-    },
-  };
+    };
+    if (finalData.meaning || finalData.phonetic || finalData.partOfSpeech) {
+      setLookupCache(cacheKey, finalData);
+    }
+    return { ok: true, data: finalData };
+  })();
+
+  lookupWordInflight.set(inflightKey, task);
+  try {
+    return await task;
+  } finally {
+    if (lookupWordInflight.get(inflightKey) === task) {
+      lookupWordInflight.delete(inflightKey);
+    }
+  }
 }
 
 async function handleListLangs() {
@@ -2253,7 +2415,19 @@ async function handleSyncDueWordsFromWeb(payload) {
   }
 }
 
+async function resetStaleBattleSessionState() {
+  if (chrome.storage?.session && !(await hasLiveBattleSidePanel())) {
+    await chrome.storage.session
+      .set({
+        [BATTLE_STATE_ACTIVE_KEY]: false,
+        [BATTLE_STATE_PAUSED_KEY]: false,
+      })
+      .catch(() => {});
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
+  await resetStaleBattleSessionState();
   await chrome.alarms.create(ALARM_NAME, { periodInMinutes: 15 });
   await setupContextMenu();
   await pullAndApplyCloudProfile();
@@ -2263,6 +2437,7 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  await resetStaleBattleSessionState();
   await chrome.alarms.create(ALARM_NAME, { periodInMinutes: 15 });
   await setupContextMenu();
   await pullAndApplyCloudProfile();
@@ -2354,7 +2529,32 @@ if (chrome.commands?.onCommand) {
 if (chrome.runtime?.onConnect) {
   chrome.runtime.onConnect.addListener((port) => {
     if (port.name !== BATTLE_PORT_NAME) return;
-    battlePorts.add(port);
+    const meta = { windowId: null, activeTabId: null };
+    battlePorts.set(port, meta);
+
+    port.onMessage.addListener((msg) => {
+      if (!msg?.type) return;
+      if (msg.type === 'BATTLE_PORT_HELLO' || msg.type === 'BATTLE_PORT_ACTIVE_TAB') {
+        if (Number.isInteger(msg.windowId)) {
+          meta.windowId = msg.windowId;
+        }
+        if (Number.isInteger(msg.tabId)) {
+          meta.activeTabId = msg.tabId;
+        }
+        if (meta.activeTabId === null && meta.windowId !== null && chrome.tabs?.query) {
+          chrome.tabs
+            .query({ active: true, windowId: meta.windowId })
+            .then(([tab]) => {
+              if (tab?.id !== undefined && meta.activeTabId === null) {
+                meta.activeTabId = tab.id;
+                reconcileActiveBattleTabs().catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }
+        reconcileActiveBattleTabs().catch(() => {});
+      }
+    });
 
     (async () => {
       if (chrome.storage?.session) {
@@ -2362,8 +2562,18 @@ if (chrome.runtime?.onConnect) {
           [BATTLE_STATE_ACTIVE_KEY]: true,
         });
       }
-      const state = await getBattleSessionState();
-      await broadcastBattleStateToAllTabs(true, state.paused);
+      if (meta.windowId === null && meta.activeTabId === null && chrome.tabs?.query) {
+        try {
+          const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+          if (tab?.id !== undefined && meta.windowId === null && meta.activeTabId === null) {
+            meta.windowId = Number.isInteger(tab.windowId) ? tab.windowId : null;
+            meta.activeTabId = tab.id;
+          }
+        } catch {
+          // Ignore query error
+        }
+      }
+      await reconcileActiveBattleTabs();
       // Warm full vocabulary cache in the background for instant duplicate checks & ⭐ badges
       fetchAllWordsForHighlight({ force: false }).catch(() => {});
     })().catch(() => {});
@@ -2372,6 +2582,7 @@ if (chrome.runtime?.onConnect) {
       battlePorts.delete(port);
       if (battlePorts.size === 0) {
         abortAllBattleWork('panel_closed');
+        activeBattleTabIds.clear();
         if (chrome.storage?.session) {
           chrome.storage.session
             .set({
@@ -2381,6 +2592,8 @@ if (chrome.runtime?.onConnect) {
             .catch(() => {});
         }
         broadcastBattleStateToAllTabs(false, false).catch(() => {});
+      } else {
+        reconcileActiveBattleTabs().catch(() => {});
       }
     });
   });
@@ -2389,7 +2602,9 @@ if (chrome.runtime?.onConnect) {
 if (chrome.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === 'loading' || changeInfo.url) {
-      abortTabWork(tabId, 'navigated');
+      if (battlePorts.size > 0 || tabAbortControllers.has(String(tabId))) {
+        abortTabWork(tabId, 'navigated');
+      }
       if (battlePorts.size > 0) {
         broadcastToBattlePorts({
           type: 'BATTLE_TAB_CHANGED',
@@ -2402,7 +2617,9 @@ if (chrome.tabs?.onUpdated) {
         });
       }
     } else if (changeInfo.status === 'complete' && battlePorts.size > 0) {
-      syncBattleStateToTab(tabId).catch(() => {});
+      if (activeBattleTabIds.has(tabId)) {
+        syncBattleStateToTab(tabId).catch(() => {});
+      }
       broadcastToBattlePorts({
         type: 'BATTLE_TAB_CHANGED',
         tabId,
@@ -2431,7 +2648,13 @@ if (chrome.tabs?.onUpdated) {
 
 if (chrome.tabs?.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
-    abortTabWork(tabId, 'closed');
+    activeBattleTabIds.delete(tabId);
+    for (const meta of battlePorts.values()) {
+      if (meta.activeTabId === tabId) meta.activeTabId = null;
+    }
+    if (battlePorts.size > 0 || tabAbortControllers.has(String(tabId))) {
+      abortTabWork(tabId, 'closed');
+    }
   });
 }
 
@@ -2440,7 +2663,15 @@ if (chrome.tabs?.onActivated) {
     if (battlePorts.size === 0) return;
     const tabId = activeInfo?.tabId;
     if (tabId === undefined) return;
-    syncBattleStateToTab(tabId).catch(() => {});
+    for (const meta of battlePorts.values()) {
+      if (meta.windowId === activeInfo.windowId || meta.windowId === null) {
+        if (meta.windowId === null && Number.isInteger(activeInfo.windowId)) {
+          meta.windowId = activeInfo.windowId;
+        }
+        meta.activeTabId = tabId;
+      }
+    }
+    reconcileActiveBattleTabs().catch(() => {});
     chrome.tabs
       .get(tabId)
       .then((tab) => {
@@ -3063,62 +3294,6 @@ async function handleBattleExpandPhrase(payload) {
   };
 }
 
-function getAiApiUrl() {
-  return getSyncApiUrl().replace(/\/api\/sync(?:\?.*)?$/, '/api/ai');
-}
-
-async function handleBattleGenerateAiPassage(payload, tabId) {
-  const stored = await chrome.storage.sync.get(['UI_LANG', 'GAS_WEB_APP_URL']);
-  const uiLang = payload?.uiLang === 'en' ? 'en' : stored.UI_LANG === 'en' ? 'en' : 'vi';
-  const authSession = await ensureFreshAuthSession(normalizeGasUrl(stored.GAS_WEB_APP_URL));
-  const bearer = getD1Bearer(authSession);
-  if (!bearer) {
-    return {
-      ok: false,
-      code: 'AI_NOT_CONFIGURED',
-      error:
-        uiLang === 'en'
-          ? 'Sign in with Google to use AI passage summaries.'
-          : 'Đăng nhập Google để dùng tóm tắt AI.',
-    };
-  }
-
-  const { signal, cleanup } = createTabAbortSignal(tabId, 20000);
-  try {
-    const res = await fetch(getAiApiUrl(), {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${bearer}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        action: 'GENERATE_PASSAGE',
-        words: Array.isArray(payload?.words) ? payload.words.slice(0, 10) : [],
-        topic: String(payload?.topic || '').trim().slice(0, 100),
-        level: payload?.level || 'B2',
-        uiLang,
-      }),
-      signal,
-    });
-    const json = await res.json().catch(() => null);
-    if (!res.ok || !json?.ok) {
-      return {
-        ok: false,
-        code: json?.code || `HTTP_${res.status}`,
-        error: json?.error || `HTTP ${res.status}`,
-      };
-    }
-    return { ok: true, data: json.data, source: json.source, cached: Boolean(json.cached) };
-  } catch (err) {
-    if (err?.name === 'AbortError') {
-      return { ok: false, code: 'ABORTED', error: 'Cancelled' };
-    }
-    return { ok: false, code: 'NETWORK_ERROR', error: err?.message || 'Network error' };
-  } finally {
-    cleanup();
-  }
-}
-
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) {
     return false;
@@ -3154,13 +3329,40 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'BATTLE_GET_STATE') {
     (async () => {
       const state = await getBattleSessionState();
-      sendResponse({ ok: true, ...state });
+      if (!state.active) {
+        sendResponse({ ok: true, active: false, paused: false });
+        return;
+      }
+      if (sender?.tab) {
+        const eligible = isTabEligibleForBattle(
+          sender.tab.id,
+          sender.tab.windowId,
+          sender.tab.active
+        );
+        if (!eligible) {
+          sendResponse({ ok: true, active: false, paused: false });
+          return;
+        }
+      }
+      sendResponse({ ok: true, active: state.active, paused: state.paused });
     })();
     return true;
   }
 
   if (message.type === 'BATTLE_SET_PAUSED') {
     (async () => {
+      if (battlePorts.size === 0) {
+        if (chrome.storage?.session) {
+          await chrome.storage.session
+            .set({
+              [BATTLE_STATE_ACTIVE_KEY]: false,
+              [BATTLE_STATE_PAUSED_KEY]: false,
+            })
+            .catch(() => {});
+        }
+        sendResponse({ ok: true, active: false, paused: false });
+        return;
+      }
       const paused = Boolean(message.paused);
       if (chrome.storage?.session) {
         await chrome.storage.session.set({ [BATTLE_STATE_PAUSED_KEY]: paused });
@@ -3172,13 +3374,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           abortAllBattleWork('paused');
         }
       }
-      const state = await getBattleSessionState();
-      await broadcastBattleStateToAllTabs(state.active, paused);
+      await reconcileActiveBattleTabs(paused);
       broadcastToBattlePorts({
         type: 'BATTLE_PAUSED_CHANGED',
         paused,
       });
-      sendResponse({ ok: true, active: state.active, paused });
+      sendResponse({ ok: true, active: true, paused });
     })();
     return true;
   }
@@ -3193,6 +3394,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'BATTLE_STORE_PAGE_INDEX') {
     (async () => {
       const tabId = sender?.tab?.id;
+      if (
+        battlePorts.size === 0 ||
+        (tabId !== undefined && !activeBattleTabIds.has(tabId))
+      ) {
+        if (tabId !== undefined) {
+          chrome.tabs
+            .sendMessage(tabId, {
+              type: 'BATTLE_STATE_SYNC',
+              active: false,
+              paused: false,
+            })
+            .catch(() => {});
+        }
+        sendResponse({ ok: false, inactive: true });
+        return;
+      }
       if (tabId !== undefined && message.index) {
         if (chrome.storage?.session) {
           await chrome.storage.session.set({
@@ -3256,21 +3473,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === 'BATTLE_GENERATE_AI_PASSAGE') {
-    (async () => {
-      try {
-        const result = await handleBattleGenerateAiPassage(
-          message.payload || {},
-          message.tabId ?? null
-        );
-        sendResponse(result);
-      } catch (err) {
-        sendResponse({ ok: false, error: err?.message || 'AI passage failed' });
-      }
-    })();
-    return true;
-  }
-
   if (
     message.type === 'BATTLE_YT_STATE' ||
     message.type === 'BATTLE_YT_TRANSCRIPT' ||
@@ -3278,9 +3480,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     message.type === 'BATTLE_YT_LIVE_PREVIEW' ||
     message.type === 'BATTLE_YT_TIME'
   ) {
+    const senderTabId = sender?.tab?.id;
+    if (
+      battlePorts.size === 0 ||
+      (senderTabId !== undefined && !activeBattleTabIds.has(senderTabId))
+    ) {
+      if (senderTabId !== undefined) {
+        chrome.tabs
+          .sendMessage(senderTabId, {
+            type: 'BATTLE_STATE_SYNC',
+            active: false,
+            paused: false,
+          })
+          .catch(() => {});
+      }
+      sendResponse({ ok: false, inactive: true });
+      return false;
+    }
     broadcastToBattlePorts({
       ...message,
-      tabId: sender?.tab?.id ?? message.tabId ?? null,
+      tabId: senderTabId ?? message.tabId ?? null,
     });
     sendResponse({ ok: true });
     return false;
