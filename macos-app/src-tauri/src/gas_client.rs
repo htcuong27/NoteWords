@@ -556,34 +556,158 @@ pub async fn backfill_pos(
     ))
 }
 
-/// Best-effort EN -> VI translation for Local-Only mode (when GAS backend is not connected).
-pub async fn translate_en_to_vi(client: &reqwest::Client, text: &str) -> String {
-    let cleaned = text.trim();
-    if cleaned.is_empty() {
-        return String::new();
+#[derive(Debug, Clone, Default)]
+pub struct LookupWordResult {
+    pub meaning: String,
+    pub phonetic: String,
+    pub part_of_speech: String,
+}
+
+pub async fn lookup_word(
+    client: &reqwest::Client,
+    gas_url: &str,
+    session: &AuthSession,
+    lang: &str,
+    word: &str,
+) -> Result<LookupWordResult, String> {
+    let val = post_gas(
+        client,
+        gas_url,
+        json!({
+            "action": "LOOKUP_WORD",
+            "lang": lang,
+            "word": word.trim(),
+        }),
+        session,
+    )
+    .await?;
+
+    let data = val.get("data").unwrap_or(&val);
+    Ok(LookupWordResult {
+        meaning: data
+            .get("meaning")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        phonetic: data
+            .get("phonetic")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        part_of_speech: data
+            .get("partOfSpeech")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+    })
+}
+
+pub fn resolve_translate_source_lang(sheet_lang: &str) -> &'static str {
+    match sheet_lang.trim().to_lowercase().as_str() {
+        "english" => "en",
+        "japanese" => "ja",
+        "korean" => "ko",
+        "chinese" => "zh-CN",
+        "french" => "fr",
+        "german" => "de",
+        "spanish" => "es",
+        _ => "en",
     }
-    let encoded: String = url::form_urlencoded::byte_serialize(cleaned.as_bytes()).collect();
-    let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=vi&dt=t&q={encoded}"
-    );
-    let Ok(resp) = client.get(&url).send().await else {
-        return String::new();
-    };
-    if !resp.status().is_success() {
-        return String::new();
-    }
-    let Ok(val) = resp.json::<Value>().await else {
-        return String::new();
-    };
+}
+
+pub fn parse_gtx_translation(val: &Value) -> String {
     let mut out = String::new();
     if let Some(sentences) = val.get(0).and_then(Value::as_array) {
         for part in sentences {
             if let Some(chunk) = part.get(0).and_then(Value::as_str) {
-                out.push_str(chunk);
+                if !chunk.trim().is_empty() {
+                    out.push_str(chunk);
+                }
             }
         }
     }
-    out.trim().to_string()
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const GTX_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Best-effort translation to Vietnamese via Google Translate GTX endpoints.
+pub async fn translate_word_to_vi(
+    client: &reqwest::Client,
+    text: &str,
+    sheet_lang: &str,
+) -> String {
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let sl = resolve_translate_source_lang(sheet_lang);
+    let encoded: String = url::form_urlencoded::byte_serialize(cleaned.as_bytes()).collect();
+    let endpoints = [
+        format!(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl={sl}&tl=vi&dt=t&q={encoded}"
+        ),
+        format!(
+            "https://translate.google.com/translate_a/single?client=gtx&sl={sl}&tl=vi&dt=t&q={encoded}"
+        ),
+    ];
+
+    for url in endpoints {
+        let resp = match client
+            .get(&url)
+            .header("User-Agent", GTX_USER_AGENT)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                crate::logger::log_warn(
+                    "TRANSLATE",
+                    format!(
+                        "GTX request failed for '{cleaned}' ({sl}): {}",
+                        format_reqwest_error(&err)
+                    ),
+                );
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            crate::logger::log_warn(
+                "TRANSLATE",
+                format!("GTX returned HTTP {} for '{cleaned}' ({sl})", status.as_u16()),
+            );
+            continue;
+        }
+
+        let val = match resp.json::<Value>().await {
+            Ok(v) => v,
+            Err(err) => {
+                crate::logger::log_warn(
+                    "TRANSLATE",
+                    format!("GTX invalid JSON for '{cleaned}' ({sl}): {err}"),
+                );
+                continue;
+            }
+        };
+
+        let translated = parse_gtx_translation(&val);
+        if !translated.is_empty() {
+            return translated;
+        }
+    }
+
+    String::new()
+}
+
+/// Best-effort EN -> VI translation helper.
+#[allow(dead_code)]
+pub async fn translate_en_to_vi(client: &reqwest::Client, text: &str) -> String {
+    translate_word_to_vi(client, text, "English").await
 }
 
 #[cfg(test)]
@@ -606,5 +730,33 @@ mod tests {
         assert!(is_invalid_action_error("[BAD_REQUEST] Unsupported POST action: SYNC_DELTA"));
         assert!(is_invalid_action_error("[BAD_REQUEST] Unsupported action: BATCH_SYNC"));
         assert!(!is_invalid_action_error("[UNAUTHORIZED] Session has expired."));
+    }
+
+    #[test]
+    fn resolves_translate_source_lang() {
+        assert_eq!(resolve_translate_source_lang("English"), "en");
+        assert_eq!(resolve_translate_source_lang("japanese"), "ja");
+        assert_eq!(resolve_translate_source_lang(" Korean "), "ko");
+        assert_eq!(resolve_translate_source_lang("Chinese"), "zh-CN");
+        assert_eq!(resolve_translate_source_lang("French"), "fr");
+        assert_eq!(resolve_translate_source_lang("German"), "de");
+        assert_eq!(resolve_translate_source_lang("Spanish"), "es");
+        assert_eq!(resolve_translate_source_lang("Unknown"), "en");
+    }
+
+    #[test]
+    fn parses_gtx_translation_chunks_and_collapses_whitespace() {
+        let sample = json!([
+            [
+                ["quần ", "trousers", null, null, 10],
+                ["   ", null],
+                ["  dài\n", "pants", null, null, 10]
+            ],
+            null,
+            "en"
+        ]);
+        assert_eq!(parse_gtx_translation(&sample), "quần dài");
+        assert_eq!(parse_gtx_translation(&json!([])), "");
+        assert_eq!(parse_gtx_translation(&json!(null)), "");
     }
 }

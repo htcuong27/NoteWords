@@ -565,19 +565,34 @@ impl LocalStore {
             .transaction()
             .map_err(|e| format!("SQLite begin tx failed: {e}"))?;
 
-        let exists: bool = tx
+        let existing_enrichments: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT 1 FROM words WHERE id = ?1",
+                "SELECT meaning, phonetic, part_of_speech FROM words WHERE id = ?1",
                 params![local_id],
-                |_| Ok(true),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(|e| format!("SQLite check local word failed: {e}"))?
-            .unwrap_or(false);
+            .map_err(|e| format!("SQLite check local word failed: {e}"))?;
 
-        if !exists {
+        let Some((local_meaning, local_phonetic, local_pos)) = existing_enrichments else {
             return Ok(false);
-        }
+        };
+
+        let merged_meaning = if !remote.meaning.trim().is_empty() {
+            remote.meaning.as_str()
+        } else {
+            local_meaning.as_str()
+        };
+        let merged_phonetic = if !remote.phonetic.trim().is_empty() {
+            remote.phonetic.as_str()
+        } else {
+            local_phonetic.as_str()
+        };
+        let merged_pos = if !remote.part_of_speech.trim().is_empty() {
+            remote.part_of_speech.as_str()
+        } else {
+            local_pos.as_str()
+        };
 
         if local_id != remote.id {
             tx.execute("DELETE FROM words WHERE id = ?1", params![local_id])
@@ -593,7 +608,7 @@ impl LocalStore {
              ON CONFLICT(id) DO UPDATE SET
                 lang = excluded.lang,
                 word = excluded.word,
-                meaning = excluded.meaning,
+                meaning = CASE WHEN TRIM(excluded.meaning) != '' THEN excluded.meaning ELSE words.meaning END,
                 context = excluded.context,
                 source_url = excluded.source_url,
                 created_at = excluded.created_at,
@@ -602,14 +617,14 @@ impl LocalStore {
                 ease_factor = excluded.ease_factor,
                 next_review_date = excluded.next_review_date,
                 last_reviewed_at = excluded.last_reviewed_at,
-                phonetic = excluded.phonetic,
+                phonetic = CASE WHEN TRIM(excluded.phonetic) != '' THEN excluded.phonetic ELSE words.phonetic END,
                 owner_email = excluded.owner_email,
-                part_of_speech = excluded.part_of_speech",
+                part_of_speech = CASE WHEN TRIM(excluded.part_of_speech) != '' THEN excluded.part_of_speech ELSE words.part_of_speech END",
             params![
                 remote.id,
                 lang,
                 remote.word,
-                remote.meaning,
+                merged_meaning,
                 remote.context,
                 remote.source_url,
                 remote.created_at,
@@ -618,9 +633,9 @@ impl LocalStore {
                 remote.ease_factor,
                 remote.next_review_date,
                 remote.last_reviewed_at,
-                remote.phonetic,
+                merged_phonetic,
                 remote.owner_email,
-                remote.part_of_speech,
+                merged_pos,
             ],
         )
         .map_err(|e| format!("SQLite replace_local_word upsert failed: {e}"))?;
@@ -636,6 +651,7 @@ impl LocalStore {
         id: &str,
         phonetic: Option<&str>,
         meaning: Option<&str>,
+        part_of_speech: Option<&str>,
     ) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| "DB mutex poisoned".to_string())?;
         let mut updated = false;
@@ -657,6 +673,16 @@ impl LocalStore {
                     params![m, id],
                 )
                 .map_err(|e| format!("SQLite update_word_enrichment meaning failed: {e}"))?;
+            updated |= n > 0;
+        }
+
+        if let Some(pos) = part_of_speech.map(str::trim).filter(|s| !s.is_empty()) {
+            let n = conn
+                .execute(
+                    "UPDATE words SET part_of_speech = ?1 WHERE id = ?2 AND TRIM(part_of_speech) = ''",
+                    params![pos, id],
+                )
+                .map_err(|e| format!("SQLite update_word_enrichment part_of_speech failed: {e}"))?;
             updated |= n > 0;
         }
 
@@ -1099,6 +1125,17 @@ impl LocalStore {
         Ok(count.max(0) as usize)
     }
 
+    pub fn update_pending_op_payload(&self, id: i64, payload_json: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB mutex poisoned".to_string())?;
+        let affected = conn
+            .execute(
+                "UPDATE pending_ops SET payload_json = ?1 WHERE id = ?2",
+                params![payload_json, id],
+            )
+            .map_err(|e| format!("SQLite update_pending_op_payload failed: {e}"))?;
+        Ok(affected > 0)
+    }
+
     pub fn remove_pending_op(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB mutex poisoned".to_string())?;
         conn.execute("DELETE FROM pending_ops WHERE id = ?1", params![id])
@@ -1500,21 +1537,54 @@ mod tests {
         local_w.id = "local-999".into();
         local_w.meaning = String::new();
         local_w.phonetic = String::new();
+        local_w.part_of_speech = String::new();
         store.upsert_word("English", &local_w).unwrap();
         assert!(store
-            .update_word_enrichment("local-999", Some("/ɪˈfɛmərəl/"), Some("ngắn ngủi"))
+            .update_word_enrichment("local-999", Some("/ɪˈfɛmərəl/"), Some("ngắn ngủi"), Some("adj"))
             .unwrap());
         let enriched = store.get_word_by_id("local-999").unwrap().unwrap();
         assert_eq!(enriched.phonetic, "/ɪˈfɛmərəl/");
         assert_eq!(enriched.meaning, "ngắn ngủi");
+        assert_eq!(enriched.part_of_speech, "adj");
 
+        // replace_local_word preserves local enrichments when remote has empty fields (remapped ID)
         let mut remote_w = w.clone();
         remote_w.id = "remote-999".into();
+        remote_w.meaning = String::new();
+        remote_w.phonetic = String::new();
+        remote_w.part_of_speech = String::new();
         assert!(store
             .replace_local_word("local-999", "English", &remote_w)
             .unwrap());
         assert!(store.get_word_by_id("local-999").unwrap().is_none());
-        assert!(store.get_word_by_id("remote-999").unwrap().is_some());
+        let replaced = store.get_word_by_id("remote-999").unwrap().unwrap();
+        assert_eq!(replaced.meaning, "ngắn ngủi");
+        assert_eq!(replaced.phonetic, "/ɪˈfɛmərəl/");
+        assert_eq!(replaced.part_of_speech, "adj");
+
+        // replace_local_word preserves local enrichments when remote has empty fields (same ID)
+        assert!(store
+            .replace_local_word("remote-999", "English", &remote_w)
+            .unwrap());
+        let replaced_same = store.get_word_by_id("remote-999").unwrap().unwrap();
+        assert_eq!(replaced_same.meaning, "ngắn ngủi");
+        assert_eq!(replaced_same.phonetic, "/ɪˈfɛmərəl/");
+        assert_eq!(replaced_same.part_of_speech, "adj");
+
+        // update_pending_op_payload updates existing row and returns false for missing ID
+        assert!(store
+            .update_pending_op_payload(op_id, r#"{"lang":"English","localId":"local-123","input":{"word":"ephemeral","meaning":"phù du"}}"#)
+            .unwrap());
+        assert!(!store
+            .update_pending_op_payload(999_999, r#"{}"#)
+            .unwrap());
+        let updated_op = store
+            .list_pending_ops()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.id == op_id)
+            .unwrap();
+        assert!(updated_op.payload_json.contains("phù du"));
 
         // Test merge_words_for_lang: preserves pending local word & local enrichment, removes stale
         let mut pending_local = w.clone();

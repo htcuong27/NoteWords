@@ -345,6 +345,177 @@ pub fn list_words(
         .list_words(&target_lang, due_only.unwrap_or(false), search.as_deref())
 }
 
+fn has_gas_auth_token(session: &AuthSession) -> bool {
+    !session.session_token.trim().is_empty()
+        || !session.id_token.trim().is_empty()
+        || !session.access_token.trim().is_empty()
+}
+
+fn merge_local_word_into_add_input(local: &Word, input: &mut AddWordInput) -> bool {
+    let mut changed = false;
+    if input.meaning.trim().is_empty() && !local.meaning.trim().is_empty() {
+        input.meaning = local.meaning.trim().to_string();
+        changed = true;
+    }
+    if input.phonetic.trim().is_empty() && !local.phonetic.trim().is_empty() {
+        input.phonetic = local.phonetic.trim().to_string();
+        changed = true;
+    }
+    if input.part_of_speech.trim().is_empty() && !local.part_of_speech.trim().is_empty() {
+        input.part_of_speech = local.part_of_speech.trim().to_string();
+        changed = true;
+    }
+    changed
+}
+
+fn build_enrichment_edit_payload(
+    local_id: &str,
+    initial_meaning_empty: bool,
+    initial_phonetic_empty: bool,
+    initial_pos_empty: bool,
+    enriched: &AddWordInput,
+) -> Option<(serde_json::Value, EditWordInput)> {
+    let mut map = serde_json::Map::new();
+    let mut edit_input = EditWordInput {
+        id: local_id.to_string(),
+        ..Default::default()
+    };
+    let mut has_updates = false;
+
+    if initial_meaning_empty && !enriched.meaning.trim().is_empty() {
+        let val = enriched.meaning.trim().to_string();
+        map.insert("meaning".to_string(), serde_json::Value::String(val.clone()));
+        edit_input.meaning = Some(val);
+        has_updates = true;
+    }
+    if initial_phonetic_empty && !enriched.phonetic.trim().is_empty() {
+        let val = enriched.phonetic.trim().to_string();
+        map.insert("phonetic".to_string(), serde_json::Value::String(val.clone()));
+        edit_input.phonetic = Some(val);
+        has_updates = true;
+    }
+    if initial_pos_empty && !enriched.part_of_speech.trim().is_empty() {
+        let val = enriched.part_of_speech.trim().to_string();
+        map.insert(
+            "partOfSpeech".to_string(),
+            serde_json::Value::String(val.clone()),
+        );
+        edit_input.part_of_speech = Some(val);
+        has_updates = true;
+    }
+
+    if !has_updates {
+        return None;
+    }
+    map.insert(
+        "id".to_string(),
+        serde_json::Value::String(local_id.to_string()),
+    );
+    Some((serde_json::Value::Object(map), edit_input))
+}
+
+async fn enrich_add_word_input(
+    http: &reqwest::Client,
+    store: &LocalStore,
+    gas_url: &str,
+    session: Option<&AuthSession>,
+    lang: &str,
+    input: &mut AddWordInput,
+    need_meaning: bool,
+) -> bool {
+    let mut changed = false;
+    let is_english = lang.eq_ignore_ascii_case("English");
+    let lookup_key = phonetics::normalize_lookup_word(&input.word);
+    let mut ipa_was_cached = false;
+
+    if is_english && input.phonetic.trim().is_empty() && !lookup_key.is_empty() {
+        if let Ok(Some(cached_ipa)) = store.get_cached_phonetic(&lookup_key) {
+            ipa_was_cached = true;
+            if !cached_ipa.trim().is_empty() {
+                input.phonetic = cached_ipa.trim().to_string();
+                changed = true;
+            }
+        }
+    }
+
+    let need_lexical =
+        is_english && (input.phonetic.trim().is_empty() || input.part_of_speech.trim().is_empty());
+    let need_gtx = need_meaning && input.meaning.trim().is_empty();
+
+    if need_lexical || need_gtx {
+        let lexical_fut = async {
+            if need_lexical {
+                Some(phonetics::fetch_datamuse_lexical(http, &input.word).await)
+            } else {
+                None
+            }
+        };
+        let translate_fut = async {
+            if need_gtx {
+                Some(gas_client::translate_word_to_vi(http, &input.word, lang).await)
+            } else {
+                None
+            }
+        };
+        let (lexical_res, gtx_res) = tokio::join!(lexical_fut, translate_fut);
+
+        if let Some((fetched_ipa, fetched_pos)) = lexical_res {
+            if !ipa_was_cached && !lookup_key.is_empty() {
+                let _ = store.set_cached_phonetic(&lookup_key, &fetched_ipa);
+            }
+            if input.phonetic.trim().is_empty() && !fetched_ipa.trim().is_empty() {
+                input.phonetic = fetched_ipa.trim().to_string();
+                changed = true;
+            }
+            if input.part_of_speech.trim().is_empty() && !fetched_pos.trim().is_empty() {
+                input.part_of_speech = fetched_pos.trim().to_string();
+                changed = true;
+            }
+        }
+
+        if let Some(translated) = gtx_res {
+            if input.meaning.trim().is_empty() && !translated.trim().is_empty() {
+                input.meaning = translated.trim().to_string();
+                changed = true;
+            }
+        }
+    }
+
+    if need_meaning
+        && input.meaning.trim().is_empty()
+        && !gas_url.trim().is_empty()
+    {
+        if let Some(sess) = session.filter(|s| has_gas_auth_token(s)) {
+            match gas_client::lookup_word(http, gas_url, sess, lang, &input.word).await {
+                Ok(looked) => {
+                    if input.meaning.trim().is_empty() && !looked.meaning.trim().is_empty() {
+                        input.meaning = looked.meaning.trim().to_string();
+                        changed = true;
+                    }
+                    if input.phonetic.trim().is_empty() && !looked.phonetic.trim().is_empty() {
+                        input.phonetic = looked.phonetic.trim().to_string();
+                        changed = true;
+                    }
+                    if input.part_of_speech.trim().is_empty()
+                        && !looked.part_of_speech.trim().is_empty()
+                    {
+                        input.part_of_speech = looked.part_of_speech.trim().to_string();
+                        changed = true;
+                    }
+                }
+                Err(err) => {
+                    logger::log_warn(
+                        "TRANSLATE",
+                        format!("GAS LOOKUP_WORD fallback failed for '{}': {err}", input.word),
+                    );
+                }
+            }
+        }
+    }
+
+    changed
+}
+
 #[tauri::command]
 pub async fn add_word(
     app: AppHandle,
@@ -361,11 +532,15 @@ pub async fn add_word(
     input.source_url = "macos".into();
 
     if let Some(existing) = services.store.find_word_by_text(&lang, &cleaned_word)? {
-        if existing.context.trim().is_empty() && !input.context.trim().is_empty() {
+        let needs_ctx = existing.context.trim().is_empty() && !input.context.trim().is_empty();
+        let needs_meaning =
+            existing.meaning.trim().is_empty() && !input.meaning.trim().is_empty();
+        if needs_ctx || needs_meaning {
             let edit = EditWordInput {
                 id: existing.id,
                 lang: Some(lang),
-                context: Some(input.context),
+                context: needs_ctx.then_some(input.context),
+                meaning: needs_meaning.then_some(input.meaning),
                 ..Default::default()
             };
             let updated = edit_word(app.clone(), services, edit).await?;
@@ -376,13 +551,10 @@ pub async fn add_word(
     }
 
     // Fast local IPA cache lookup (no network blocking)
-    let mut needs_ipa = false;
     if input.phonetic.trim().is_empty() && lang.eq_ignore_ascii_case("English") {
         let key = phonetics::normalize_lookup_word(&cleaned_word);
         if let Some(cached) = services.store.get_cached_phonetic(&key)? {
             input.phonetic = cached;
-        } else {
-            needs_ipa = true;
         }
     }
 
@@ -411,6 +583,10 @@ pub async fn add_word(
         part_of_speech: input.part_of_speech.trim().to_string(),
     };
 
+    let initial_meaning_empty = input.meaning.trim().is_empty();
+    let initial_phonetic_empty = input.phonetic.trim().is_empty();
+    let initial_pos_empty = input.part_of_speech.trim().is_empty();
+
     // Save locally FIRST so UI, macOS Services, and Anki confirm immediately (<10ms).
     services.store.upsert_word(&lang, &word)?;
     let pending_op_id = if has_cloud {
@@ -426,7 +602,7 @@ pub async fn add_word(
     refresh_tray(&app, &services.store, &lang);
     let _ = app.emit("notewords:words-changed", ());
 
-    // Background enrichment (Datamuse IPA, Google Apps Script sync, or offline EN->VI translation)
+    // Background enrichment (Datamuse IPA/POS, translation, and cloud sync)
     let bg_app = app.clone();
     let bg_store = Arc::clone(&services.store);
     let bg_sync_lock = Arc::clone(&services.sync_lock);
@@ -438,48 +614,140 @@ pub async fn add_word(
     let mut bg_input = input;
 
     tauri::async_runtime::spawn(async move {
-        if needs_ipa {
-            let key = phonetics::normalize_lookup_word(&cleaned_word);
-            let fetched = phonetics::fetch_datamuse_ipa(&bg_http, &cleaned_word).await;
-            let _ = bg_store.set_cached_phonetic(&key, &fetched);
-            if !fetched.is_empty() {
-                bg_input.phonetic = fetched.clone();
-                if bg_store
-                    .update_word_enrichment(&local_id, Some(&fetched), None)
-                    .unwrap_or(false)
-                {
-                    let _ = bg_app.emit("notewords:words-changed", ());
-                }
+        let enriched = enrich_add_word_input(
+            &bg_http,
+            &bg_store,
+            &bg_gas_url,
+            session.as_ref(),
+            &bg_lang,
+            &mut bg_input,
+            bg_use_d1 || !has_cloud,
+        )
+        .await;
+
+        if enriched {
+            if bg_store
+                .update_word_enrichment(
+                    &local_id,
+                    Some(&bg_input.phonetic),
+                    Some(&bg_input.meaning),
+                    Some(&bg_input.part_of_speech),
+                )
+                .unwrap_or(false)
+            {
+                let _ = bg_app.emit("notewords:words-changed", ());
+            }
+            if let Some(op_id) = pending_op_id {
+                let updated_payload = serde_json::json!({
+                    "lang": bg_lang,
+                    "localId": local_id,
+                    "input": bg_input,
+                });
+                let _ = bg_store.update_pending_op_payload(op_id, &updated_payload.to_string());
             }
         }
 
         if has_cloud {
             if let Some(sess) = session {
-                if bg_use_d1
-                    && bg_input.meaning.trim().is_empty()
-                    && bg_lang.eq_ignore_ascii_case("English")
-                {
-                    let translated = gas_client::translate_en_to_vi(&bg_http, &cleaned_word).await;
-                    if !translated.is_empty() {
-                        bg_input.meaning = translated.clone();
-                        if bg_store
-                            .update_word_enrichment(&local_id, None, Some(&translated))
-                            .unwrap_or(false)
-                        {
-                            let _ = bg_app.emit("notewords:words-changed", ());
-                        }
-                    }
-                }
-
                 let _sync_guard = bg_sync_lock.lock().await;
                 if let Some(op_id) = pending_op_id {
-                    // If `sync_with_cloud` already flushed this ADD_WORD while we waited, skip.
+                    // If `sync_with_cloud` already flushed this ADD_WORD while we waited,
+                    // push a follow-up EDIT for any newly enriched fields so D1 never stays blank.
                     if !bg_store.has_pending_op(op_id) {
+                        if bg_use_d1 {
+                            if let Some((edit_payload, mut edit_input)) =
+                                build_enrichment_edit_payload(
+                                    &local_id,
+                                    initial_meaning_empty,
+                                    initial_phonetic_empty,
+                                    initial_pos_empty,
+                                    &bg_input,
+                                )
+                            {
+                                edit_input.lang = Some(bg_lang.clone());
+                                let fresh_cursor = bg_store
+                                    .get_config()
+                                    .map(|c| c.d1_sync_cursor)
+                                    .unwrap_or(0);
+                                let since = if fresh_cursor > 0 {
+                                    fresh_cursor
+                                } else {
+                                    d1_skip_pull_since_ms()
+                                };
+                                let today = sm2::get_today_date_string();
+                                let edit_op = d1_client::D1SyncOp {
+                                    client_op_id: uuid::Uuid::new_v4().to_string(),
+                                    op_type: "EDIT".to_string(),
+                                    payload: edit_payload,
+                                };
+                                match d1_client::sync_delta(
+                                    &bg_http,
+                                    &sess,
+                                    &bg_lang,
+                                    since,
+                                    &today,
+                                    &bg_sm2_speed,
+                                    &[edit_op],
+                                )
+                                .await
+                                {
+                                    Ok(res) => {
+                                        if let Some(first) = res.results.first() {
+                                            if first.ok {
+                                                if let Some(ref remote) = first.word {
+                                                    let _ = bg_store.upsert_word(&bg_lang, remote);
+                                                }
+                                                let _ = apply_d1_inline_delta(
+                                                    &bg_app,
+                                                    &bg_store,
+                                                    &bg_lang,
+                                                    fresh_cursor,
+                                                    &res,
+                                                );
+                                                let _ = bg_app.emit("notewords:words-changed", ());
+                                            } else if !is_d1_terminal_error(&first.code) {
+                                                let payload = serde_json::json!({
+                                                    "lang": bg_lang,
+                                                    "input": edit_input,
+                                                });
+                                                let _ = bg_store.enqueue_pending_op(
+                                                    "EDIT_WORD",
+                                                    &local_id,
+                                                    &payload.to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if !gas_client::is_terminal_sync_error(&err) {
+                                            let payload = serde_json::json!({
+                                                "lang": bg_lang,
+                                                "input": edit_input,
+                                            });
+                                            let _ = bg_store.enqueue_pending_op(
+                                                "EDIT_WORD",
+                                                &local_id,
+                                                &payload.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         return;
                     }
                 }
 
                 if bg_use_d1 {
+                    if bg_input.meaning.trim().is_empty() {
+                        logger::log_warn(
+                            "D1_SYNC",
+                            format!(
+                                "Pushing ADD '{}' to D1 with empty meaning after translation fallbacks",
+                                bg_input.word
+                            ),
+                        );
+                    }
                     let client_op_id = pending_op_id
                         .map(|id| format_d1_pending_op_id(id, &local_id, "ADD_WORD"))
                         .unwrap_or_else(|| format!("mac-add_word-{local_id}"));
@@ -585,21 +853,43 @@ pub async fn add_word(
                                 if let Some(op_id) = pending_op_id {
                                     let _ = bg_store.remove_pending_op(op_id);
                                 }
+                            } else if bg_input.meaning.trim().is_empty() {
+                                // Best-effort local translation while queued offline
+                                let translated = gas_client::translate_word_to_vi(
+                                    &bg_http,
+                                    &cleaned_word,
+                                    &bg_lang,
+                                )
+                                .await;
+                                if !translated.is_empty() {
+                                    bg_input.meaning = translated.clone();
+                                    if bg_store
+                                        .update_word_enrichment(
+                                            &local_id,
+                                            None,
+                                            Some(&translated),
+                                            None,
+                                        )
+                                        .unwrap_or(false)
+                                    {
+                                        let _ = bg_app.emit("notewords:words-changed", ());
+                                    }
+                                    if let Some(op_id) = pending_op_id {
+                                        let updated_payload = serde_json::json!({
+                                            "lang": bg_lang,
+                                            "localId": local_id,
+                                            "input": bg_input,
+                                        });
+                                        let _ = bg_store.update_pending_op_payload(
+                                            op_id,
+                                            &updated_payload.to_string(),
+                                        );
+                                    }
+                                }
                             }
-                            // Fall through to best-effort local EN -> VI translation while queued offline
                         }
                     }
                 }
-            }
-        }
-
-        if bg_input.meaning.trim().is_empty() && bg_lang.eq_ignore_ascii_case("English") {
-            let translated = gas_client::translate_en_to_vi(&bg_http, &cleaned_word).await;
-            if bg_store
-                .update_word_enrichment(&local_id, None, Some(&translated))
-                .unwrap_or(false)
-            {
-                let _ = bg_app.emit("notewords:words-changed", ());
             }
         }
     });
@@ -1605,23 +1895,81 @@ pub async fn run_sync_with_d1(
         }
         let client_op_id = format_d1_pending_op_id(op.id, &op.entity_id, &op.op_type);
         let mapped = match op.op_type.as_str() {
-            "ADD_WORD" => serde_json::from_value::<AddWordInput>(
-                parsed.get("input").cloned().unwrap_or_default(),
-            )
-            .ok()
-            .map(|input| d1_client::D1SyncOp {
-                client_op_id,
-                op_type: "ADD".to_string(),
-                payload: serde_json::json!({
-                    "id": parsed.get("localId").and_then(|v| v.as_str()).unwrap_or(""),
-                    "word": input.word.trim(),
-                    "meaning": input.meaning.trim(),
-                    "context": input.context.trim(),
-                    "sourceUrl": input.source_url.trim(),
-                    "phonetic": input.phonetic.trim(),
-                    "partOfSpeech": input.part_of_speech.trim(),
-                }),
-            }),
+            "ADD_WORD" => {
+                if let Ok(mut input) = serde_json::from_value::<AddWordInput>(
+                    parsed.get("input").cloned().unwrap_or_default(),
+                ) {
+                    let local_id = parsed
+                        .get("localId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let orig_meaning = input.meaning.clone();
+                    let orig_phonetic = input.phonetic.clone();
+                    let orig_pos = input.part_of_speech.clone();
+
+                    if !local_id.is_empty() {
+                        if let Ok(Some(local_word)) = services.store.get_word_by_id(local_id) {
+                            merge_local_word_into_add_input(&local_word, &mut input);
+                        }
+                    }
+
+                    let needs_enrich = input.meaning.trim().is_empty()
+                        || (lang.eq_ignore_ascii_case("English")
+                            && (input.phonetic.trim().is_empty()
+                                || input.part_of_speech.trim().is_empty()));
+                    if needs_enrich {
+                        enrich_add_word_input(
+                            &services.http,
+                            &services.store,
+                            &config.gas_url,
+                            Some(&session),
+                            &lang,
+                            &mut input,
+                            true,
+                        )
+                        .await;
+                    }
+
+                    let enriched_vs_op = input.meaning != orig_meaning
+                        || input.phonetic != orig_phonetic
+                        || input.part_of_speech != orig_pos;
+                    if enriched_vs_op {
+                        if !local_id.is_empty() {
+                            let _ = services.store.update_word_enrichment(
+                                local_id,
+                                Some(&input.phonetic),
+                                Some(&input.meaning),
+                                Some(&input.part_of_speech),
+                            );
+                        }
+                        let updated_payload = serde_json::json!({
+                            "lang": lang,
+                            "localId": local_id,
+                            "input": input,
+                        });
+                        let _ = services
+                            .store
+                            .update_pending_op_payload(op.id, &updated_payload.to_string());
+                    }
+
+                    Some(d1_client::D1SyncOp {
+                        client_op_id,
+                        op_type: "ADD".to_string(),
+                        payload: serde_json::json!({
+                            "id": local_id,
+                            "word": input.word.trim(),
+                            "meaning": input.meaning.trim(),
+                            "context": input.context.trim(),
+                            "sourceUrl": input.source_url.trim(),
+                            "phonetic": input.phonetic.trim(),
+                            "partOfSpeech": input.part_of_speech.trim(),
+                        }),
+                    })
+                } else {
+                    None
+                }
+            }
             "EDIT_WORD" => serde_json::from_value::<EditWordInput>(
                 parsed.get("input").cloned().unwrap_or_default(),
             )
@@ -3040,5 +3388,73 @@ mod tests {
         assert_eq!(store.list_words("English", false, None).unwrap().len(), 1);
 
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn merge_local_word_into_add_input_fills_only_empty_fields() {
+        let local = Word {
+            id: "local-1".into(),
+            word: "trousers".into(),
+            meaning: "quần dài".into(),
+            context: String::new(),
+            source_url: "macos".into(),
+            created_at: String::new(),
+            repetition: 0,
+            interval: 0,
+            ease_factor: 2.5,
+            next_review_date: String::new(),
+            last_reviewed_at: String::new(),
+            phonetic: "/trˈaʊzɝz/".into(),
+            owner_email: String::new(),
+            part_of_speech: "n".into(),
+        };
+
+        let mut input = AddWordInput {
+            word: "trousers".into(),
+            meaning: String::new(),
+            phonetic: "/custom/".into(),
+            part_of_speech: String::new(),
+            ..Default::default()
+        };
+
+        assert!(merge_local_word_into_add_input(&local, &mut input));
+        assert_eq!(input.meaning, "quần dài");
+        assert_eq!(input.phonetic, "/custom/");
+        assert_eq!(input.part_of_speech, "n");
+
+        // Second merge changes nothing
+        assert!(!merge_local_word_into_add_input(&local, &mut input));
+    }
+
+    #[test]
+    fn build_enrichment_edit_payload_omits_existing_and_empty_fields() {
+        let enriched_none = AddWordInput {
+            word: "apart".into(),
+            meaning: String::new(),
+            phonetic: "/ʌpˈɑrt/".into(),
+            part_of_speech: String::new(),
+            ..Default::default()
+        };
+        assert!(build_enrichment_edit_payload("id-1", true, false, true, &enriched_none).is_none());
+
+        let enriched_partial = AddWordInput {
+            word: "apart".into(),
+            meaning: "tách biệt".into(),
+            phonetic: "/ʌpˈɑrt/".into(),
+            part_of_speech: "adv".into(),
+            ..Default::default()
+        };
+        let (json_payload, edit_input) =
+            build_enrichment_edit_payload("id-1", true, false, true, &enriched_partial).unwrap();
+        let obj = json_payload.as_object().unwrap();
+        assert_eq!(obj.get("id").and_then(|v| v.as_str()), Some("id-1"));
+        assert_eq!(obj.get("meaning").and_then(|v| v.as_str()), Some("tách biệt"));
+        assert_eq!(obj.get("partOfSpeech").and_then(|v| v.as_str()), Some("adv"));
+        assert!(!obj.contains_key("phonetic"));
+
+        assert_eq!(edit_input.id, "id-1");
+        assert_eq!(edit_input.meaning.as_deref(), Some("tách biệt"));
+        assert_eq!(edit_input.part_of_speech.as_deref(), Some("adv"));
+        assert!(edit_input.phonetic.is_none());
     }
 }

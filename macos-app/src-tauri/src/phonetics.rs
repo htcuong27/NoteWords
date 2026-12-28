@@ -206,54 +206,67 @@ fn is_single_english_token(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || c == '\'' || c == '-')
 }
 
-async fn fetch_single_word_ipa(client: &reqwest::Client, word: &str) -> String {
+pub fn parse_datamuse_tags(tags: &[String]) -> (String, String) {
+    let mut ipa = String::new();
+    let mut pos_list: Vec<&str> = Vec::new();
+    for tag in tags {
+        if let Some(raw) = tag.strip_prefix("ipa_pron:") {
+            if ipa.is_empty() {
+                ipa = normalize_ipa_string(raw);
+            }
+        } else {
+            let trimmed = tag.trim();
+            if matches!(trimmed, "n" | "v" | "adj" | "adv") && !pos_list.contains(&trimmed) {
+                pos_list.push(trimmed);
+            }
+        }
+    }
+    (ipa, pos_list.join(", "))
+}
+
+async fn fetch_single_word_lexical(client: &reqwest::Client, word: &str) -> (String, String) {
     if !is_single_english_token(word) {
-        return String::new();
+        return (String::new(), String::new());
     }
     let url = format!(
-        "https://api.datamuse.com/words?sp={}&md=r&ipa=1&max=1",
+        "https://api.datamuse.com/words?sp={}&md=rp&ipa=1&max=1",
         url::form_urlencoded::byte_serialize(word.as_bytes()).collect::<String>()
     );
     let Ok(res) = client.get(&url).send().await else {
-        return String::new();
+        return (String::new(), String::new());
     };
     if !res.status().is_success() {
-        return String::new();
+        return (String::new(), String::new());
     }
     let Ok(entries) = res.json::<Vec<DatamuseEntry>>().await else {
-        return String::new();
+        return (String::new(), String::new());
     };
     let Some(exact) = entries
         .into_iter()
         .find(|e| e.word.eq_ignore_ascii_case(word))
     else {
-        return String::new();
+        return (String::new(), String::new());
     };
-    for tag in exact.tags {
-        if let Some(raw) = tag.strip_prefix("ipa_pron:") {
-            return normalize_ipa_string(raw);
-        }
-    }
-    String::new()
+    parse_datamuse_tags(&exact.tags)
 }
 
-pub async fn fetch_datamuse_ipa(client: &reqwest::Client, word: &str) -> String {
+pub async fn fetch_datamuse_lexical(client: &reqwest::Client, word: &str) -> (String, String) {
     let key = normalize_lookup_word(word);
     if key.is_empty() {
-        return String::new();
+        return (String::new(), String::new());
     }
 
     if is_single_english_token(&key) {
-        return fetch_single_word_ipa(client, &key).await;
+        return fetch_single_word_lexical(client, &key).await;
     }
 
     let parts: Vec<&str> = key.split_whitespace().collect();
     if (2..=3).contains(&parts.len()) && parts.iter().all(|p| is_single_english_token(p)) {
         let mut resolved = Vec::with_capacity(parts.len());
         for part in parts {
-            let ipa = fetch_single_word_ipa(client, part).await;
+            let (ipa, _) = fetch_single_word_lexical(client, part).await;
             if ipa.is_empty() {
-                return String::new();
+                return (String::new(), String::new());
             }
             resolved.push(
                 ipa.trim_start_matches(['/', '['])
@@ -261,10 +274,14 @@ pub async fn fetch_datamuse_ipa(client: &reqwest::Client, word: &str) -> String 
                     .to_string(),
             );
         }
-        return format!("/{}/", resolved.join(" "));
+        return (format!("/{}/", resolved.join(" ")), String::new());
     }
 
-    String::new()
+    (String::new(), String::new())
+}
+
+pub async fn fetch_datamuse_ipa(client: &reqwest::Client, word: &str) -> String {
+    fetch_datamuse_lexical(client, word).await.0
 }
 
 #[cfg(test)]
@@ -278,5 +295,27 @@ mod tests {
         assert_eq!(info.primary_stress_syllable, Some(2));
         assert_eq!(info.total_syllables, 3);
         assert!(info.tokens.iter().any(|t| t.token_type == "primary"));
+    }
+
+    #[test]
+    fn parse_datamuse_tags_extracts_ipa_and_deduplicates_pos() {
+        let tags = vec![
+            "ipa_pron:trˈaʊzɝz".to_string(),
+            "n".to_string(),
+            "v".to_string(),
+            "n".to_string(),
+            "u".to_string(),
+            "adj".to_string(),
+            "adv".to_string(),
+            "prop".to_string(),
+        ];
+        let (ipa, pos) = parse_datamuse_tags(&tags);
+        assert_eq!(ipa, "/trˈaʊzɝz/");
+        assert_eq!(pos, "n, v, adj, adv");
+
+        let only_u = vec!["u".to_string()];
+        let (ipa_empty, pos_empty) = parse_datamuse_tags(&only_u);
+        assert_eq!(ipa_empty, "");
+        assert_eq!(pos_empty, "");
     }
 }
