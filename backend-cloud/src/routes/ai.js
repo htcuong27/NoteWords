@@ -5,6 +5,7 @@
  *   - `GENERATE_PASSAGE` : Generate a contextual cloze passage covering all target words
  *   - `COMPARE_NUANCE`   : Compare synonym nuances + generate nuance quiz questions
  *   - `CHECK_SENTENCE`   : Evaluate a learner-written sentence using target words
+ *   - `ENRICH_WORDS`     : Auto-fill missing meaning, partOfSpeech, phonetic, and context in batches
  *
  * Auth & Key Priority:
  *   1. BYOK via `X-Gemini-Key` header (never logged, bypasses server quota).
@@ -34,12 +35,14 @@ const CACHE_TTL_MS = {
   COMPARE_NUANCE: 7 * DAY_MS,
   GENERATE_PASSAGE: DAY_MS,
   CHECK_SENTENCE: 0,
+  ENRICH_WORDS: 30 * DAY_MS,
 };
 
 const VALID_ACTIONS = new Set([
   'GENERATE_PASSAGE',
   'COMPARE_NUANCE',
   'CHECK_SENTENCE',
+  'ENRICH_WORDS',
 ]);
 
 async function sha256Hex(input) {
@@ -68,6 +71,31 @@ function normalizeWords(rawWords) {
         word: w,
         meaning: String(item.meaning || '').trim().slice(0, 160),
         partOfSpeech: String(item.partOfSpeech || '').trim().slice(0, 40),
+      });
+    }
+  }
+  return cleaned;
+}
+
+function normalizeEnrichWords(rawWords) {
+  if (!Array.isArray(rawWords)) return [];
+  const cleaned = [];
+  for (let i = 0; i < rawWords.length && cleaned.length < 10; i += 1) {
+    const item = rawWords[i];
+    if (typeof item === 'string') {
+      const w = item.trim().slice(0, 80);
+      if (w) {
+        cleaned.push({ word: w, meaning: '', partOfSpeech: '', phonetic: '', context: '' });
+      }
+    } else if (item && typeof item === 'object') {
+      const w = String(item.word || '').trim().slice(0, 80);
+      if (!w) continue;
+      cleaned.push({
+        word: w,
+        meaning: String(item.meaning || '').trim().slice(0, 160),
+        partOfSpeech: String(item.partOfSpeech || '').trim().slice(0, 40),
+        phonetic: String(item.phonetic || '').trim().slice(0, 80),
+        context: String(item.context || '').trim().slice(0, 300),
       });
     }
   }
@@ -174,6 +202,70 @@ function buildPrompt(action, body) {
       cacheKeySource: JSON.stringify({
         action,
         uiLang,
+        words: words.map((w) => w.word.toLowerCase()).sort(),
+      }),
+    };
+  }
+
+  if (action === 'ENRICH_WORDS') {
+    const words = normalizeEnrichWords(body?.words);
+    if (words.length === 0) {
+      return { error: 'At least one word is required in "words".' };
+    }
+
+    const lang = String(body?.lang || 'English').trim().slice(0, 40) || 'English';
+    const targetLang =
+      String(body?.targetLang || 'vi').trim().toLowerCase().slice(0, 10) || 'vi';
+    const targetLangName =
+      targetLang === 'vi'
+        ? 'Vietnamese'
+        : targetLang === 'en'
+          ? 'English'
+          : targetLang;
+
+    const wordListLines = words
+      .map((item, idx) => {
+        const hints = [];
+        if (item.meaning) hints.push(`meaning="${item.meaning}"`);
+        if (item.partOfSpeech) hints.push(`partOfSpeech="${item.partOfSpeech}"`);
+        if (item.phonetic) hints.push(`phonetic="${item.phonetic}"`);
+        if (item.context) hints.push(`context="${item.context}"`);
+        return (
+          `${idx + 1}. "${item.word}"` +
+          (hints.length > 0 ? ` (existing hints: ${hints.join(', ')})` : '')
+        );
+      })
+      .join('\n');
+
+    const prompt = [
+      `You are an expert ${lang} lexicographer enriching vocabulary flashcards.`,
+      `For each word below, provide ALL four fields ("meaning", "partOfSpeech", "phonetic", "context") consistent with any existing user hints so generated fields match the intended sense.`,
+      `Words:\n${wordListLines}`,
+      `Field rules:`,
+      `- "meaning": concise natural translation in ${targetLangName} (1-6 words, up to 2 common senses separated by "; ").`,
+      `- "partOfSpeech": normalized abbreviations from [n, v, adj, adv, prep, conj, pron, interj, det], up to 3 comma-separated (e.g. "n, v").`,
+      `- "phonetic": IPA transcription wrapped in /.../.`,
+      `- "context": one clear, natural English example sentence (8-22 words) using the word naturally.`,
+      `Return ONLY valid JSON with this exact structure:`,
+      `{`,
+      `  "items": [`,
+      `    {`,
+      `      "word": "exact word from input",`,
+      `      "meaning": "concise ${targetLangName} meaning",`,
+      `      "partOfSpeech": "adj",`,
+      `      "phonetic": "/.../",`,
+      `      "context": "One natural English example sentence using the word."`,
+      `    }`,
+      `  ]`,
+      `}`,
+    ].join('\n\n');
+
+    return {
+      prompt,
+      cacheKeySource: JSON.stringify({
+        action,
+        lang: lang.toLowerCase(),
+        targetLang,
         words: words.map((w) => w.word.toLowerCase()).sort(),
       }),
     };
@@ -354,7 +446,8 @@ export async function onRequestPost(context) {
       {
         ok: false,
         code: 'BAD_REQUEST',
-        error: 'Unsupported action. Use GENERATE_PASSAGE, COMPARE_NUANCE, or CHECK_SENTENCE.',
+        error:
+          'Unsupported action. Use GENERATE_PASSAGE, COMPARE_NUANCE, CHECK_SENTENCE, or ENRICH_WORDS.',
       },
       400
     );
