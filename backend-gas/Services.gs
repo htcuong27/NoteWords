@@ -7,7 +7,7 @@
 
 const SERVICE_CACHE_TTL_SECONDS = 21600; // 6 hours
 const TRANSLATE_CACHE_PREFIX = "nw_tr_v1_";
-const LEXICAL_CACHE_PREFIX = "nw_lex_v1_";
+const LEXICAL_CACHE_PREFIX = "nw_lex_v2_";
 
 function buildServiceCacheKey(prefix, rawKey) {
   const normalized = String(rawKey || "").trim().toLowerCase();
@@ -171,25 +171,101 @@ function formatPosList(rawTags) {
 
 const LEXICAL_BATCH_CHUNK_SIZE = 10;
 
-function parseDictionaryPosResponse(responseText) {
+function normalizeIpaPhonetic(rawIpa) {
+  const ipa = String(rawIpa || "").trim();
+  if (!ipa) return "";
+  return (ipa.charAt(0) === "/" && ipa.charAt(ipa.length - 1) === "/") ||
+    (ipa.charAt(0) === "[" && ipa.charAt(ipa.length - 1) === "]")
+    ? ipa
+    : "/" + ipa + "/";
+}
+
+/**
+ * Parse Free Dictionary API response JSON into `{ phonetic, partOfSpeech, example }`.
+ */
+function parseDictionaryEntryResponse(responseText, cleanedWord) {
+  let phonetic = "";
+  let partOfSpeech = "";
+  let example = "";
+  const lowerWord = cleanEnglishLookupWord(cleanedWord);
+
   try {
     const entries = JSON.parse(responseText);
-    if (!Array.isArray(entries) || entries.length === 0) return "";
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return { phonetic: "", partOfSpeech: "", example: "" };
+    }
 
-    const collected = [];
+    const collectedPos = [];
+    let bestMatchingExample = "";
+    let fallbackExample = "";
+
     for (let i = 0; i < entries.length; i++) {
-      const meanings = entries[i] && entries[i].meanings;
+      const entry = entries[i];
+      if (!entry || typeof entry !== "object") continue;
+
+      if (!phonetic) {
+        if (typeof entry.phonetic === "string" && entry.phonetic.trim()) {
+          phonetic = normalizeIpaPhonetic(entry.phonetic);
+        } else if (Array.isArray(entry.phonetics)) {
+          for (let p = 0; p < entry.phonetics.length; p++) {
+            const pItem = entry.phonetics[p];
+            if (pItem && typeof pItem.text === "string" && pItem.text.trim()) {
+              phonetic = normalizeIpaPhonetic(pItem.text);
+              break;
+            }
+          }
+        }
+      }
+
+      const meanings = entry.meanings;
       if (!Array.isArray(meanings)) continue;
+
       for (let j = 0; j < meanings.length; j++) {
-        if (meanings[j] && meanings[j].partOfSpeech) {
-          collected.push(meanings[j].partOfSpeech);
+        const meaning = meanings[j];
+        if (!meaning || typeof meaning !== "object") continue;
+
+        if (meaning.partOfSpeech) {
+          collectedPos.push(meaning.partOfSpeech);
+        }
+
+        const definitions = meaning.definitions;
+        if (!Array.isArray(definitions)) continue;
+
+        for (let d = 0; d < definitions.length; d++) {
+          const def = definitions[d];
+          if (!def || typeof def.example !== "string") continue;
+          const candidate = def.example.replace(/\s+/g, " ").trim();
+          if (candidate.length < 12 || candidate.length > 280) continue;
+
+          if (!fallbackExample) {
+            fallbackExample = candidate;
+          }
+          if (
+            !bestMatchingExample &&
+            lowerWord &&
+            candidate.toLowerCase().indexOf(lowerWord) !== -1
+          ) {
+            bestMatchingExample = candidate;
+          }
         }
       }
     }
-    return formatPosList(collected);
+
+    partOfSpeech = formatPosList(collectedPos);
+    example = bestMatchingExample || fallbackExample;
   } catch (_err) {
-    return "";
+    return { phonetic: "", partOfSpeech: "", example: "" };
   }
+
+  return {
+    phonetic: phonetic,
+    partOfSpeech: partOfSpeech,
+    example: example,
+  };
+}
+
+function parseDictionaryPosResponse(responseText) {
+  return parseDictionaryEntryResponse(responseText, "").partOfSpeech;
 }
 
 function parseDatamuseLexicalResponse(responseText, cleanedWord) {
@@ -210,14 +286,7 @@ function parseDatamuseLexicalResponse(responseText, cleanedWord) {
           return typeof tag === "string" && tag.indexOf("ipa_pron:") === 0;
         });
         if (ipaTag) {
-          const ipa = ipaTag.slice("ipa_pron:".length).trim();
-          if (ipa) {
-            phonetic =
-              (ipa.charAt(0) === "/" && ipa.charAt(ipa.length - 1) === "/") ||
-              (ipa.charAt(0) === "[" && ipa.charAt(ipa.length - 1) === "]")
-                ? ipa
-                : "/" + ipa + "/";
-          }
+          phonetic = normalizeIpaPhonetic(ipaTag.slice("ipa_pron:".length));
         }
 
         const posTags = exact.tags.filter(function (tag) {
@@ -241,11 +310,12 @@ function parseDatamuseLexicalResponse(responseText, cleanedWord) {
 }
 
 /**
- * Fallback lookup via Free Dictionary API for richer POS tags (prep, conj, pron, interj, det, etc.).
+ * Fallback lookup via Free Dictionary API for phonetic, richer POS tags, and example sentence.
  */
-function fetchPartOfSpeechFromDictionary(cleanedWord) {
+function fetchDictionaryEntry(cleanedWord) {
+  const empty = { phonetic: "", partOfSpeech: "", example: "" };
   if (!cleanedWord || !/^[a-z'-]+$/.test(cleanedWord)) {
-    return "";
+    return empty;
   }
   try {
     const url =
@@ -253,40 +323,67 @@ function fetchPartOfSpeechFromDictionary(cleanedWord) {
       encodeURIComponent(cleanedWord);
     const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
     if (res.getResponseCode() !== 200) {
-      return "";
+      return empty;
     }
-    return parseDictionaryPosResponse(res.getContentText());
+    return parseDictionaryEntryResponse(res.getContentText(), cleanedWord);
   } catch (err) {
-    Logger.log('Dictionary POS lookup failed for "' + cleanedWord + '": ' + err.message);
-    return "";
+    Logger.log('Dictionary entry lookup failed for "' + cleanedWord + '": ' + err.message);
+    return empty;
   }
 }
 
 /**
- * Best-effort English IPA + Part of Speech lookup via Datamuse API (`md=rp&ipa=1`),
+ * Fallback lookup via Free Dictionary API for richer POS tags (prep, conj, pron, interj, det, etc.).
+ */
+function fetchPartOfSpeechFromDictionary(cleanedWord) {
+  return fetchDictionaryEntry(cleanedWord).partOfSpeech;
+}
+
+/**
+ * Best-effort English IPA + Part of Speech + example lookup via Datamuse API (`md=rp&ipa=1`),
  * with Free Dictionary API fallback and 6h ScriptCache.
  */
-function fetchWordLexicalInfo(text, lang) {
+function fetchWordLexicalInfo(text, lang, options) {
   if (!isEnglishLang(lang)) {
-    return { phonetic: "", partOfSpeech: "" };
+    return { phonetic: "", partOfSpeech: "", example: "" };
   }
 
   const cleaned = cleanEnglishLookupWord(text);
   if (!cleaned || !/^[a-z'-]+$/.test(cleaned)) {
-    return { phonetic: "", partOfSpeech: "" };
+    return { phonetic: "", partOfSpeech: "", example: "" };
   }
 
+  const includeExample = Boolean(options && options.includeExample === true);
   const cacheKey = buildServiceCacheKey(LEXICAL_CACHE_PREFIX, "en:" + cleaned);
   const cached = safeCacheGetJson(cacheKey);
   if (cached && typeof cached === "object") {
-    return {
+    const cachedResult = {
       phonetic: String(cached.phonetic || ""),
       partOfSpeech: String(cached.partOfSpeech || ""),
+      example: String(cached.example || ""),
     };
+    if (!includeExample || cachedResult.example) {
+      return cachedResult;
+    }
+    const dictFallback = fetchDictionaryEntry(cleaned);
+    const merged = {
+      phonetic: cachedResult.phonetic || dictFallback.phonetic,
+      partOfSpeech: cachedResult.partOfSpeech || dictFallback.partOfSpeech,
+      example: dictFallback.example,
+    };
+    if (
+      merged.phonetic !== cachedResult.phonetic ||
+      merged.partOfSpeech !== cachedResult.partOfSpeech ||
+      merged.example
+    ) {
+      safeCachePutJson(cacheKey, merged, SERVICE_CACHE_TTL_SECONDS);
+    }
+    return merged;
   }
 
   let phonetic = "";
   let partOfSpeech = "";
+  let example = "";
 
   try {
     const url =
@@ -303,33 +400,65 @@ function fetchWordLexicalInfo(text, lang) {
     Logger.log('Lexical lookup failed for "' + text + '": ' + err.message);
   }
 
-  if (!partOfSpeech) {
-    partOfSpeech = fetchPartOfSpeechFromDictionary(cleaned);
+  if (!partOfSpeech || !phonetic || (includeExample && !example)) {
+    const dictEntry = fetchDictionaryEntry(cleaned);
+    if (!phonetic && dictEntry.phonetic) {
+      phonetic = dictEntry.phonetic;
+    }
+    if (!partOfSpeech && dictEntry.partOfSpeech) {
+      partOfSpeech = dictEntry.partOfSpeech;
+    }
+    if (!example && dictEntry.example) {
+      example = dictEntry.example;
+    }
   }
 
   const result = {
     phonetic: phonetic,
     partOfSpeech: partOfSpeech,
+    example: example,
   };
-  if (phonetic || partOfSpeech) {
+  if (phonetic || partOfSpeech || example) {
     safeCachePutJson(cacheKey, result, SERVICE_CACHE_TTL_SECONDS);
   }
   return result;
 }
 
 /**
- * Parallel batch IPA + Part of Speech lookup using `UrlFetchApp.fetchAll()` in chunks
- * with 6h ScriptCache read-through (Datamuse primary + Free Dictionary API fallback for POS misses).
- * Returns a map `{ [cleanedWord]: { phonetic, partOfSpeech } }`.
+ * Parallel batch IPA + Part of Speech + optional example lookup using `UrlFetchApp.fetchAll()`
+ * in chunks with 6h ScriptCache read-through (Datamuse primary + Free Dictionary API fallback).
+ * When `options && options.includeExample === true`, queries Free Dictionary API in Pass 2 for
+ * any word missing `example`, `partOfSpeech`, or `phonetic`.
+ * Returns a map `{ [cleanedWord]: { phonetic, partOfSpeech, example } }`.
  */
-function fetchWordLexicalInfoBatch(words, lang) {
+function fetchWordLexicalInfoBatch(words, lang, options) {
   const resultsByCleaned = {};
   if (!isEnglishLang(lang) || !Array.isArray(words) || words.length === 0) {
     return resultsByCleaned;
   }
 
+  const includeExample = Boolean(options && options.includeExample === true);
   const uncachedCleaned = [];
+  const dictPass2Words = [];
+  const dictPass2Seen = {};
+  const cacheDirtySeen = {};
+  const cacheDirtyWords = [];
   const seen = {};
+
+  function queueDictPass2(cleaned) {
+    if (!dictPass2Seen[cleaned]) {
+      dictPass2Seen[cleaned] = true;
+      dictPass2Words.push(cleaned);
+    }
+  }
+
+  function markCacheDirty(cleaned) {
+    if (!cacheDirtySeen[cleaned]) {
+      cacheDirtySeen[cleaned] = true;
+      cacheDirtyWords.push(cleaned);
+    }
+  }
+
   for (let i = 0; i < words.length; i++) {
     const cleaned = cleanEnglishLookupWord(words[i]);
     if (!cleaned || !/^[a-z'-]+$/.test(cleaned) || seen[cleaned]) {
@@ -340,20 +469,20 @@ function fetchWordLexicalInfoBatch(words, lang) {
     const cacheKey = buildServiceCacheKey(LEXICAL_CACHE_PREFIX, "en:" + cleaned);
     const cached = safeCacheGetJson(cacheKey);
     if (cached && typeof cached === "object") {
-      resultsByCleaned[cleaned] = {
+      const info = {
         phonetic: String(cached.phonetic || ""),
         partOfSpeech: String(cached.partOfSpeech || ""),
+        example: String(cached.example || ""),
       };
+      resultsByCleaned[cleaned] = info;
+      if (includeExample && (!info.example || !info.partOfSpeech || !info.phonetic)) {
+        queueDictPass2(cleaned);
+      }
     } else {
       uncachedCleaned.push(cleaned);
+      markCacheDirty(cleaned);
     }
   }
-
-  if (uncachedCleaned.length === 0) {
-    return resultsByCleaned;
-  }
-
-  const missingPosAfterDatamuse = [];
 
   // Pass 1: Parallel Datamuse fetchAll in chunks
   for (let offset = 0; offset < uncachedCleaned.length; offset += LEXICAL_BATCH_CHUNK_SIZE) {
@@ -373,27 +502,33 @@ function fetchWordLexicalInfoBatch(words, lang) {
       for (let i = 0; i < chunk.length; i++) {
         const cleaned = chunk[i];
         const res = responses[i];
-        let parsed = { phonetic: "", partOfSpeech: "" };
+        let parsed = { phonetic: "", partOfSpeech: "", example: "" };
         if (res && res.getResponseCode() === 200) {
-          parsed = parseDatamuseLexicalResponse(res.getContentText(), cleaned);
+          const dm = parseDatamuseLexicalResponse(res.getContentText(), cleaned);
+          parsed.phonetic = dm.phonetic;
+          parsed.partOfSpeech = dm.partOfSpeech;
         }
         resultsByCleaned[cleaned] = parsed;
-        if (!parsed.partOfSpeech) {
-          missingPosAfterDatamuse.push(cleaned);
+        if (
+          includeExample
+            ? !parsed.example || !parsed.partOfSpeech || !parsed.phonetic
+            : !parsed.partOfSpeech
+        ) {
+          queueDictPass2(cleaned);
         }
       }
     } catch (chunkErr) {
       Logger.log("Datamuse fetchAll chunk failed, falling back per-item: " + chunkErr.message);
       for (let i = 0; i < chunk.length; i++) {
         const cleaned = chunk[i];
-        resultsByCleaned[cleaned] = fetchWordLexicalInfo(cleaned, lang);
+        resultsByCleaned[cleaned] = fetchWordLexicalInfo(cleaned, lang, options);
       }
     }
   }
 
-  // Pass 2: Parallel Free Dictionary API fallback for Datamuse POS misses
-  for (let offset = 0; offset < missingPosAfterDatamuse.length; offset += LEXICAL_BATCH_CHUNK_SIZE) {
-    const chunk = missingPosAfterDatamuse.slice(offset, offset + LEXICAL_BATCH_CHUNK_SIZE);
+  // Pass 2: Parallel Free Dictionary API fallback
+  for (let offset = 0; offset < dictPass2Words.length; offset += LEXICAL_BATCH_CHUNK_SIZE) {
+    const chunk = dictPass2Words.slice(offset, offset + LEXICAL_BATCH_CHUNK_SIZE);
     const requests = chunk.map(function (cleaned) {
       return {
         url:
@@ -403,45 +538,65 @@ function fetchWordLexicalInfoBatch(words, lang) {
       };
     });
 
+    function mergeEntry(cleaned, entry) {
+      if (!entry) return;
+      const cur = resultsByCleaned[cleaned] || {
+        phonetic: "",
+        partOfSpeech: "",
+        example: "",
+      };
+      let changed = false;
+      if (!cur.phonetic && entry.phonetic) {
+        cur.phonetic = entry.phonetic;
+        changed = true;
+      }
+      if (!cur.partOfSpeech && entry.partOfSpeech) {
+        cur.partOfSpeech = entry.partOfSpeech;
+        changed = true;
+      }
+      if (!cur.example && entry.example) {
+        cur.example = entry.example;
+        changed = true;
+      }
+      resultsByCleaned[cleaned] = cur;
+      if (changed) {
+        markCacheDirty(cleaned);
+      }
+    }
+
     try {
       const responses = UrlFetchApp.fetchAll(requests);
       for (let i = 0; i < chunk.length; i++) {
         const cleaned = chunk[i];
         const res = responses[i];
         if (res && res.getResponseCode() === 200) {
-          const pos = parseDictionaryPosResponse(res.getContentText());
-          if (pos) {
-            if (!resultsByCleaned[cleaned]) {
-              resultsByCleaned[cleaned] = { phonetic: "", partOfSpeech: pos };
-            } else {
-              resultsByCleaned[cleaned].partOfSpeech = pos;
-            }
-          }
+          mergeEntry(cleaned, parseDictionaryEntryResponse(res.getContentText(), cleaned));
         }
       }
     } catch (dictChunkErr) {
       Logger.log("Dictionary fetchAll chunk failed, falling back per-item: " + dictChunkErr.message);
       for (let i = 0; i < chunk.length; i++) {
         const cleaned = chunk[i];
-        const pos = fetchPartOfSpeechFromDictionary(cleaned);
-        if (pos) {
-          if (!resultsByCleaned[cleaned]) {
-            resultsByCleaned[cleaned] = { phonetic: "", partOfSpeech: pos };
-          } else {
-            resultsByCleaned[cleaned].partOfSpeech = pos;
-          }
-        }
+        mergeEntry(cleaned, fetchDictionaryEntry(cleaned));
       }
     }
   }
 
-  // Populate 6h ScriptCache for newly fetched hits
-  for (let i = 0; i < uncachedCleaned.length; i++) {
-    const cleaned = uncachedCleaned[i];
+  // Populate 6h ScriptCache for newly fetched or enriched hits
+  for (let i = 0; i < cacheDirtyWords.length; i++) {
+    const cleaned = cacheDirtyWords[i];
     const info = resultsByCleaned[cleaned];
-    if (info && (info.phonetic || info.partOfSpeech)) {
+    if (info && (info.phonetic || info.partOfSpeech || info.example)) {
       const cacheKey = buildServiceCacheKey(LEXICAL_CACHE_PREFIX, "en:" + cleaned);
-      safeCachePutJson(cacheKey, info, SERVICE_CACHE_TTL_SECONDS);
+      safeCachePutJson(
+        cacheKey,
+        {
+          phonetic: info.phonetic || "",
+          partOfSpeech: info.partOfSpeech || "",
+          example: info.example || "",
+        },
+        SERVICE_CACHE_TTL_SECONDS,
+      );
     }
   }
 

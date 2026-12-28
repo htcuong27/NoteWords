@@ -612,9 +612,54 @@ function handleDeleteWord(lang, payload, userEmail) {
   return id;
 }
 
+const BACKFILL_ALLOWED_FIELDS = [
+  "meaning",
+  "partOfSpeech",
+  "phonetic",
+  "context",
+];
+
+function createEmptyBackfillFieldCounts() {
+  return {
+    meaning: 0,
+    partOfSpeech: 0,
+    phonetic: 0,
+    context: 0,
+  };
+}
+
+function resolveBackfillRequestedFields(rawFields) {
+  const valid = [];
+  if (Array.isArray(rawFields)) {
+    for (let i = 0; i < rawFields.length; i++) {
+      const f = String(rawFields[i] || "").trim();
+      if (
+        BACKFILL_ALLOWED_FIELDS.indexOf(f) !== -1 &&
+        valid.indexOf(f) === -1
+      ) {
+        valid.push(f);
+      }
+    }
+  }
+  return valid.length > 0 ? valid : ["partOfSpeech"];
+}
+
+function isBackfillFieldEmpty(value, isPos) {
+  if (isPos) {
+    return !normalizePartOfSpeech(value);
+  }
+  return !String(value === null || value === undefined ? "" : value).trim();
+}
+
+function preserveExistingSheetCell(rawVal) {
+  return typeof rawVal === "string" ? sanitizeCellForSheets(rawVal) : rawVal;
+}
+
 /**
- * Batch-backfill `partOfSpeech` for existing English words owned by `userEmail`
- * that currently have an empty `partOfSpeech` column.
+ * Batch-backfill optional missing fields (`meaning`, `partOfSpeech`, `phonetic`, `context`)
+ * for existing English words owned by `userEmail`.
+ * Defaults to `["partOfSpeech"]` when `payload.fields` is omitted or empty for full backward compatibility.
+ * Never overwrites non-empty cells on the sheet.
  */
 function handleBackfillPartOfSpeech(lang, payload, userEmail) {
   if (!isEnglishLang(lang)) {
@@ -624,8 +669,18 @@ function handleBackfillPartOfSpeech(lang, payload, userEmail) {
       remainingCount: 0,
       skippedIds: [],
       updatedItems: [],
+      fieldCounts: createEmptyBackfillFieldCounts(),
     };
   }
+
+  const requestedFields = resolveBackfillRequestedFields(
+    payload && payload.fields,
+  );
+  const wantMeaning = requestedFields.indexOf("meaning") !== -1;
+  const wantPos = requestedFields.indexOf("partOfSpeech") !== -1;
+  const wantPhonetic = requestedFields.indexOf("phonetic") !== -1;
+  const wantContext = requestedFields.indexOf("context") !== -1;
+  const wantLexical = wantPos || wantPhonetic || wantContext;
 
   const parsedLimit = Number(payload && payload.limit);
   const limit = isFinite(parsedLimit)
@@ -650,6 +705,7 @@ function handleBackfillPartOfSpeech(lang, payload, userEmail) {
       remainingCount: 0,
       skippedIds: [],
       updatedItems: [],
+      fieldCounts: createEmptyBackfillFieldCounts(),
     };
   }
 
@@ -663,35 +719,146 @@ function handleBackfillPartOfSpeech(lang, payload, userEmail) {
     const item = rowToObject(row);
     if (item.deletedAt) continue;
     if (!isRowOwnedByUser(item.ownerEmail, userEmail)) continue;
-    if (item.partOfSpeech || skipIdMap[item.id]) continue;
+    if (skipIdMap[item.id]) continue;
+
+    const needsMeaning = wantMeaning && isBackfillFieldEmpty(item.meaning, false);
+    const needsPos = wantPos && isBackfillFieldEmpty(item.partOfSpeech, true);
+    const needsPhonetic = wantPhonetic && isBackfillFieldEmpty(item.phonetic, false);
+    const needsContext = wantContext && isBackfillFieldEmpty(item.context, false);
+    if (!needsMeaning && !needsPos && !needsPhonetic && !needsContext) {
+      continue;
+    }
     candidates.push(item);
   }
 
   const batch = candidates.slice(0, limit);
   const remainingCount = Math.max(0, candidates.length - batch.length);
-  const foundById = {};
-  const skippedIds = [];
 
-  const batchWords = batch.map(function (item) {
-    return item.word;
-  });
-  const posByCleanedWord = fetchPartOfSpeechBatch(batchWords, lang);
+  // External lookups run outside ScriptLock
+  const lexicalWords = [];
+  if (wantLexical) {
+    for (let i = 0; i < batch.length; i++) {
+      const item = batch[i];
+      const needsPos = wantPos && isBackfillFieldEmpty(item.partOfSpeech, true);
+      const needsPhonetic = wantPhonetic && isBackfillFieldEmpty(item.phonetic, false);
+      const needsContext = wantContext && isBackfillFieldEmpty(item.context, false);
+      if (needsPos || needsPhonetic || needsContext) {
+        lexicalWords.push(item.word);
+      }
+    }
+  }
+
+  const lexicalByCleanedWord =
+    lexicalWords.length > 0
+      ? fetchWordLexicalInfoBatch(lexicalWords, lang, {
+          includeExample: wantContext,
+        })
+      : {};
+
+  const patchById = {};
+  const skippedIds = [];
+  const targetLang = payload && payload.targetLang;
 
   for (let i = 0; i < batch.length; i++) {
     const item = batch[i];
+    const rawWord = String(item.word || "").trim();
+    const rawWordLower = rawWord.toLowerCase();
     const cleaned = cleanEnglishLookupWord(item.word);
-    const pos = cleaned ? posByCleanedWord[cleaned] || "" : "";
-    if (pos) {
-      foundById[item.id] = pos;
+    const lexical = cleaned ? lexicalByCleanedWord[cleaned] || null : null;
+    const patch = {};
+    let hasPatch = false;
+
+    if (wantMeaning && isBackfillFieldEmpty(item.meaning, false)) {
+      const rawMeaning = String(
+        translateWord(item.word, lang, targetLang) || "",
+      ).trim();
+      if (rawMeaning && rawMeaning.toLowerCase() !== rawWordLower) {
+        const sanitizedMeaning = enforceMaxLength(
+          rawMeaning,
+          MAX_FIELD_LENGTHS.meaning,
+          "meaning",
+          true,
+        );
+        if (sanitizedMeaning && sanitizedMeaning.toLowerCase() !== rawWordLower) {
+          patch.meaning = sanitizedMeaning;
+          hasPatch = true;
+        }
+      }
+    }
+
+    if (
+      wantPos &&
+      isBackfillFieldEmpty(item.partOfSpeech, true) &&
+      lexical &&
+      lexical.partOfSpeech
+    ) {
+      const posVal = enforceMaxLength(
+        normalizePartOfSpeech(lexical.partOfSpeech),
+        MAX_FIELD_LENGTHS.partOfSpeech,
+        "partOfSpeech",
+        true,
+      );
+      if (posVal) {
+        patch.partOfSpeech = posVal;
+        hasPatch = true;
+      }
+    }
+
+    if (
+      wantPhonetic &&
+      isBackfillFieldEmpty(item.phonetic, false) &&
+      lexical &&
+      lexical.phonetic
+    ) {
+      const phoneticVal = enforceMaxLength(
+        String(lexical.phonetic).trim(),
+        MAX_FIELD_LENGTHS.phonetic,
+        "phonetic",
+        true,
+      );
+      if (phoneticVal) {
+        patch.phonetic = phoneticVal;
+        hasPatch = true;
+      }
+    }
+
+    if (
+      wantContext &&
+      isBackfillFieldEmpty(item.context, false) &&
+      lexical &&
+      lexical.example
+    ) {
+      const rawExample = String(lexical.example).trim();
+      if (rawExample.length >= 6 && rawExample.toLowerCase() !== rawWordLower) {
+        const contextVal = enforceMaxLength(
+          rawExample,
+          MAX_FIELD_LENGTHS.context,
+          "context",
+          true,
+        );
+        if (
+          contextVal &&
+          contextVal.length >= 6 &&
+          contextVal.toLowerCase() !== rawWordLower
+        ) {
+          patch.context = contextVal;
+          hasPatch = true;
+        }
+      }
+    }
+
+    if (hasPatch) {
+      patchById[item.id] = patch;
     } else {
       skippedIds.push(item.id);
     }
   }
 
-  const foundIds = Object.keys(foundById);
+  const patchIds = Object.keys(patchById);
   const updatedItems = [];
+  const fieldCounts = createEmptyBackfillFieldCounts();
 
-  if (foundIds.length > 0) {
+  if (patchIds.length > 0) {
     withScriptLock(function () {
       const lockedSheet = getOrCreateSheet(lang);
       const lockedLastRow = lockedSheet.getLastRow();
@@ -700,45 +867,119 @@ function handleBackfillPartOfSpeech(lang, payload, userEmail) {
       const currentRows = lockedSheet
         .getRange(2, 1, lockedLastRow - 1, SHEET_HEADERS.length)
         .getValues();
-
+      const numRows = currentRows.length;
       const nowIso = new Date().toISOString();
-      const colNOValues = new Array(currentRows.length);
-      for (let i = 0; i < currentRows.length; i++) {
+
+      const colCMeaning = new Array(numRows);
+      const colDContext = new Array(numRows);
+      const colLPhonetic = new Array(numRows);
+      const colNPos = new Array(numRows);
+      const colOUpdatedAt = new Array(numRows);
+
+      let dirtyMeaning = false;
+      let dirtyContext = false;
+      let dirtyPhonetic = false;
+      let dirtyPos = false;
+
+      for (let i = 0; i < numRows; i++) {
         const row = currentRows[i];
         const rowId = String(row[0] || "").trim();
+        const existingMeaningRaw = row[2];
+        const existingContextRaw = row[3];
+        const existingPhoneticRaw = row[11];
         const existingPosRaw = row[13];
         const existingUpdatedAt = formatIsoOrString(row[14]);
         const existingDeletedAt = formatIsoOrString(row[15]);
 
-        if (
-          foundById[rowId] &&
-          !existingDeletedAt &&
-          isRowOwnedByUser(row[12], userEmail) &&
-          !normalizePartOfSpeech(existingPosRaw)
-        ) {
-          const posVal = foundById[rowId];
-          colNOValues[i] = [sanitizeCellForSheets(posVal), nowIso];
-          updatedItems.push({
-            id: rowId,
-            partOfSpeech: posVal,
-          });
-        } else {
-          colNOValues[i] = [
-            typeof existingPosRaw === "string"
-              ? sanitizeCellForSheets(existingPosRaw)
-              : existingPosRaw,
-            existingUpdatedAt,
-          ];
+        let outMeaning = preserveExistingSheetCell(existingMeaningRaw);
+        let outContext = preserveExistingSheetCell(existingContextRaw);
+        let outPhonetic = preserveExistingSheetCell(existingPhoneticRaw);
+        let outPos = preserveExistingSheetCell(existingPosRaw);
+        let outUpdatedAt = existingUpdatedAt;
+
+        const patch = patchById[rowId];
+        if (patch && !existingDeletedAt && isRowOwnedByUser(row[12], userEmail)) {
+          const filledFields = [];
+          const entry = { id: rowId, filledFields: filledFields };
+
+          if (patch.meaning && isBackfillFieldEmpty(existingMeaningRaw, false)) {
+            outMeaning = sanitizeCellForSheets(patch.meaning);
+            entry.meaning = patch.meaning;
+            filledFields.push("meaning");
+            fieldCounts.meaning += 1;
+            dirtyMeaning = true;
+          }
+
+          if (
+            patch.partOfSpeech &&
+            isBackfillFieldEmpty(existingPosRaw, true)
+          ) {
+            outPos = sanitizeCellForSheets(patch.partOfSpeech);
+            entry.partOfSpeech = patch.partOfSpeech;
+            filledFields.push("partOfSpeech");
+            fieldCounts.partOfSpeech += 1;
+            dirtyPos = true;
+          }
+
+          if (
+            patch.phonetic &&
+            isBackfillFieldEmpty(existingPhoneticRaw, false)
+          ) {
+            outPhonetic = sanitizeCellForSheets(patch.phonetic);
+            entry.phonetic = patch.phonetic;
+            filledFields.push("phonetic");
+            fieldCounts.phonetic += 1;
+            dirtyPhonetic = true;
+          }
+
+          if (patch.context && isBackfillFieldEmpty(existingContextRaw, false)) {
+            outContext = sanitizeCellForSheets(patch.context);
+            entry.context = patch.context;
+            filledFields.push("context");
+            fieldCounts.context += 1;
+            dirtyContext = true;
+          }
+
+          if (filledFields.length > 0) {
+            outUpdatedAt = nowIso;
+            updatedItems.push(entry);
+          }
         }
+
+        colCMeaning[i] = [outMeaning];
+        colDContext[i] = [outContext];
+        colLPhonetic[i] = [outPhonetic];
+        colNPos[i] = [outPos];
+        colOUpdatedAt[i] = [outUpdatedAt];
       }
 
       if (updatedItems.length > 0) {
-        lockedSheet
-          .getRange(2, 15, colNOValues.length, 1)
-          .setNumberFormat("@");
-        lockedSheet
-          .getRange(2, 14, colNOValues.length, 2)
-          .setValues(colNOValues);
+        if (dirtyMeaning && dirtyContext) {
+          const colCD = new Array(numRows);
+          for (let i = 0; i < numRows; i++) {
+            colCD[i] = [colCMeaning[i][0], colDContext[i][0]];
+          }
+          lockedSheet.getRange(2, 3, numRows, 2).setValues(colCD);
+        } else if (dirtyMeaning) {
+          lockedSheet.getRange(2, 3, numRows, 1).setValues(colCMeaning);
+        } else if (dirtyContext) {
+          lockedSheet.getRange(2, 4, numRows, 1).setValues(colDContext);
+        }
+
+        if (dirtyPhonetic) {
+          lockedSheet.getRange(2, 12, numRows, 1).setValues(colLPhonetic);
+        }
+
+        lockedSheet.getRange(2, 15, numRows, 1).setNumberFormat("@");
+        if (dirtyPos) {
+          const colNO = new Array(numRows);
+          for (let i = 0; i < numRows; i++) {
+            colNO[i] = [colNPos[i][0], colOUpdatedAt[i][0]];
+          }
+          lockedSheet.getRange(2, 14, numRows, 2).setValues(colNO);
+        } else {
+          lockedSheet.getRange(2, 15, numRows, 1).setValues(colOUpdatedAt);
+        }
       }
     });
   }
@@ -749,6 +990,7 @@ function handleBackfillPartOfSpeech(lang, payload, userEmail) {
     remainingCount: remainingCount,
     skippedIds: skippedIds,
     updatedItems: updatedItems,
+    fieldCounts: fieldCounts,
   };
 }
 

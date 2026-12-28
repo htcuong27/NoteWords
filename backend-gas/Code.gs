@@ -92,6 +92,7 @@ const API_CAPABILITIES = [
   "lookup_word",
   "export_data",
   "mirror_upsert",
+  "backfill_fields",
 ];
 
 let isHoldingScriptLock = false;
