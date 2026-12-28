@@ -275,6 +275,76 @@ export async function pushD1Edit({ payload, lang = 'English' }) {
   return first?.item || null;
 }
 
+/**
+ * Push multiple EDIT operations to D1 in chunks of 50.
+ * Only defined field keys are included in each op payload so existing D1 columns remain untouched.
+ */
+export async function pushD1EditsBatch({ edits = [], lang = 'English' } = {}) {
+  const list = (Array.isArray(edits) ? edits : [])
+    .map((entry) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const id = String(entry.id || '').trim();
+      if (!id) return null;
+      const payload = { id };
+      for (const [key, value] of Object.entries(entry)) {
+        if (key === 'id' || value === undefined) continue;
+        payload[key] = value;
+      }
+      return Object.keys(payload).length > 1 ? payload : null;
+    })
+    .filter(Boolean);
+
+  if (list.length === 0) {
+    return { items: [], failedOps: [], words: getD1Cursor(lang).words };
+  }
+
+  const items = [];
+  const failedOps = [];
+  let words = getD1Cursor(lang).words;
+
+  for (let i = 0; i < list.length; i += MIGRATE_CHUNK_SIZE) {
+    const chunk = list.slice(i, i + MIGRATE_CHUNK_SIZE);
+    const ops = chunk.map((payload, idx) => ({
+      clientOpId: makeClientOpId(`editb${i + idx}`),
+      type: 'EDIT',
+      payload,
+    }));
+    const opIdToWordId = new Map(ops.map((op, idx) => [op.clientOpId, chunk[idx].id]));
+    const res = await syncD1({ lang, ops });
+    const results = Array.isArray(res.results) ? res.results : [];
+    const seenOpIds = new Set();
+
+    for (const r of results) {
+      if (r?.clientOpId) seenOpIds.add(r.clientOpId);
+      if (r?.ok) {
+        if (r.item) items.push(r.item);
+      } else if (r?.ok === false) {
+        failedOps.push({
+          id: opIdToWordId.get(r.clientOpId) || '',
+          code: r.code || 'D1_OP_ERROR',
+          error: r.error || 'D1 edit failed.',
+        });
+      }
+    }
+
+    for (const op of ops) {
+      if (!seenOpIds.has(op.clientOpId)) {
+        failedOps.push({
+          id: opIdToWordId.get(op.clientOpId) || '',
+          code: 'D1_OP_MISSING',
+          error: 'Missing D1 edit result.',
+        });
+      }
+    }
+
+    if (Array.isArray(res.words)) {
+      words = res.words;
+    }
+  }
+
+  return { items, failedOps, words };
+}
+
 export async function pushD1Review({ payload, lang = 'English', keepalive = false }) {
   const op = {
     clientOpId: makeClientOpId('rev'),

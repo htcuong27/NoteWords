@@ -21,6 +21,7 @@ import {
   pushD1Add,
   pushD1Delete,
   pushD1Edit,
+  pushD1EditsBatch,
   pushD1Review,
   pushD1ReviewsBatch,
 } from './d1Sync';
@@ -1086,9 +1087,11 @@ export async function editWord({
   phonetic,
   partOfSpeech,
   lang = getCurrentLang(),
+  url,
+  forceGas = false,
 }) {
   const cleanedWord = word !== undefined ? cleanWordText(word) : undefined;
-  if (isD1SyncActive()) {
+  if (!forceGas && isD1SyncActive()) {
     return pushD1Edit({
       lang,
       payload: {
@@ -1102,7 +1105,7 @@ export async function editWord({
       },
     });
   }
-  const baseUrl = requireApiUrl();
+  const baseUrl = requireApiUrl(url);
   const json = await postGas(
     {
       action: 'EDIT_WORD',
@@ -1124,6 +1127,168 @@ export async function editWord({
     );
   }
   return json.data;
+}
+
+/**
+ * Edit multiple words in chunks of 50 via D1 `/api/sync` or GAS `BATCH_SYNC`,
+ * including ONLY defined field keys in each op payload so untouched columns remain intact.
+ * Falls back sequentially to `editWord()` when GAS does not support `BATCH_SYNC`.
+ */
+export async function batchEditWords({
+  edits = [],
+  lang = getCurrentLang(),
+  url,
+} = {}) {
+  const validEdits = (Array.isArray(edits) ? edits : [])
+    .map((entry) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const id = String(entry.id || '').trim();
+      if (!id) return null;
+      const payload = { id };
+      for (const [key, value] of Object.entries(entry)) {
+        if (key === 'id' || value === undefined) continue;
+        payload[key] = key === 'word' ? cleanWordText(value) : value;
+      }
+      return Object.keys(payload).length > 1 ? payload : null;
+    })
+    .filter(Boolean);
+
+  if (validEdits.length === 0) {
+    return { updatedItems: [], failedIds: [] };
+  }
+
+  if (!url && isD1SyncActive()) {
+    const res = await pushD1EditsBatch({ edits: validEdits, lang });
+    const failedIds = (res.failedOps || []).map((f) => f.id).filter(Boolean);
+    return {
+      updatedItems: Array.isArray(res.items) ? res.items : [],
+      failedIds,
+    };
+  }
+
+  const baseUrl = requireApiUrl(url);
+  const cacheKey = buildCacheKey(baseUrl, lang);
+  const CHUNK_SIZE = 50;
+  const updatedItems = [];
+  const failedIds = [];
+  const updatedMap = new Map();
+
+  let fallbackStartIndex = -1;
+
+  for (let i = 0; i < validEdits.length; i += CHUNK_SIZE) {
+    const chunk = validEdits.slice(i, i + CHUNK_SIZE);
+    const ops = chunk.map((payload, idx) => ({
+      clientOpId: `editb-${Date.now()}-${i + idx}-${payload.id}`,
+      type: 'EDIT',
+      payload,
+    }));
+
+    try {
+      const json = await postGas(
+        {
+          action: 'BATCH_SYNC',
+          lang,
+          clientToday: getTodayDateString(),
+          ops,
+        },
+        baseUrl
+      );
+
+      const results = Array.isArray(json?.data?.results)
+        ? json.data.results
+        : Array.isArray(json?.results)
+          ? json.results
+          : [];
+      const byOpId = new Map(ops.map((op, idx) => [op.clientOpId, chunk[idx]]));
+      const handledIds = new Set();
+
+      for (const r of results) {
+        const orig = byOpId.get(r?.clientOpId);
+        if (!orig) continue;
+        handledIds.add(orig.id);
+        if (r.ok) {
+          const item = r.word || r.item || orig;
+          updatedItems.push(item);
+          if (item?.id) updatedMap.set(item.id, item);
+        } else {
+          failedIds.push(orig.id);
+        }
+      }
+
+      for (const edit of chunk) {
+        if (!handledIds.has(edit.id)) {
+          failedIds.push(edit.id);
+        }
+      }
+    } catch (err) {
+      if (err?.code === 'UNAUTHORIZED') {
+        throw err;
+      }
+      fallbackStartIndex = i;
+      break;
+    }
+  }
+
+  if (fallbackStartIndex >= 0) {
+    for (let j = fallbackStartIndex; j < validEdits.length; j += 1) {
+      const edit = validEdits[j];
+      try {
+        const saved = await editWord({
+          ...edit,
+          lang,
+          url: baseUrl,
+          forceGas: true,
+        });
+        const item = saved || edit;
+        updatedItems.push(item);
+        if (item?.id) updatedMap.set(item.id, item);
+      } catch (seqErr) {
+        if (seqErr?.code === 'UNAUTHORIZED') {
+          throw seqErr;
+        }
+        failedIds.push(edit.id);
+      }
+    }
+  }
+
+  if (updatedMap.size > 0) {
+    mutateWordsCache(cacheKey, (words) =>
+      words.map((w) => (updatedMap.has(w.id) ? { ...w, ...updatedMap.get(w.id) } : w))
+    );
+  }
+
+  return { updatedItems, failedIds };
+}
+
+/**
+ * Fast read-only lexical & translation lookup via GAS `LOOKUP_WORD`.
+ * Returns `null` gracefully on non-auth errors; re-throws on `UNAUTHORIZED`.
+ */
+export async function lookupWordViaGas({
+  word,
+  lang = getCurrentLang(),
+  targetLang = 'vi',
+  url,
+} = {}) {
+  const cleanedWord = cleanWordText(word);
+  if (!cleanedWord) return null;
+  try {
+    const json = await postGas(
+      {
+        action: 'LOOKUP_WORD',
+        lang,
+        word: cleanedWord,
+        targetLang,
+      },
+      url
+    );
+    return json?.data || null;
+  } catch (err) {
+    if (err?.code === 'UNAUTHORIZED') {
+      throw err;
+    }
+    return null;
+  }
 }
 
 /**
@@ -1151,23 +1316,25 @@ export async function deleteWord({ id, lang = getCurrentLang(), keepalive = fals
 }
 
 /**
- * Batch-backfill `partOfSpeech` for existing English words missing POS.
+ * Batch-backfill missing fields (defaults to `partOfSpeech`) for existing English words.
  */
 export async function backfillPartOfSpeech({
   lang = getCurrentLang(),
   limit = 20,
   skipIds = [],
+  fields,
 } = {}) {
   const baseUrl = requireApiUrl();
-  const json = await postGas(
-    {
-      action: 'BACKFILL_POS',
-      lang,
-      limit,
-      skipIds,
-    },
-    baseUrl
-  );
+  const payload = {
+    action: 'BACKFILL_POS',
+    lang,
+    limit,
+    skipIds,
+  };
+  if (Array.isArray(fields) && fields.length > 0) {
+    payload.fields = fields;
+  }
+  const json = await postGas(payload, baseUrl);
   const result = json.data || {
     updatedCount: 0,
     checkedCount: 0,
@@ -1177,17 +1344,34 @@ export async function backfillPartOfSpeech({
   };
 
   if (Array.isArray(result.updatedItems) && result.updatedItems.length > 0) {
-    const posById = new Map(
-      result.updatedItems.map((entry) => [entry.id, entry.partOfSpeech])
-    );
-    const cacheKey = buildCacheKey(baseUrl, lang);
-    mutateWordsCache(cacheKey, (words) =>
-      words.map((item) =>
-        posById.has(item.id)
-          ? { ...item, partOfSpeech: posById.get(item.id) }
-          : item
-      )
-    );
+    const allowedFields = ['meaning', 'partOfSpeech', 'phonetic', 'context'];
+    const patchById = new Map();
+    for (const entry of result.updatedItems) {
+      if (!entry || !entry.id) continue;
+      const patch = {};
+      for (const field of allowedFields) {
+        if (
+          entry[field] !== undefined &&
+          entry[field] !== null &&
+          String(entry[field]).trim() !== ''
+        ) {
+          patch[field] = entry[field];
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        patchById.set(entry.id, patch);
+      }
+    }
+    if (patchById.size > 0) {
+      const cacheKey = buildCacheKey(baseUrl, lang);
+      mutateWordsCache(cacheKey, (words) =>
+        words.map((item) =>
+          patchById.has(item.id)
+            ? { ...item, ...patchById.get(item.id) }
+            : item
+        )
+      );
+    }
   }
 
   return result;

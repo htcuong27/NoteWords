@@ -196,6 +196,35 @@ export async function checkSentence({ targetWords, sentence, uiLang = 'vi' } = {
 }
 
 /**
+ * Enrich up to 10 vocabulary words with missing meaning, partOfSpeech, phonetic, and context via Hybrid AI.
+ */
+export async function enrichWords({ words, lang = 'English', targetLang = 'vi', uiLang = 'vi' } = {}) {
+  const simplifiedWords = Array.isArray(words)
+    ? words
+        .map((w) => ({
+          word: String(w?.word || '').trim(),
+          meaning: String(w?.meaning || '').trim(),
+          partOfSpeech: String(w?.partOfSpeech || w?.pos || '').trim(),
+          phonetic: String(w?.phonetic || '').trim(),
+          context: String(w?.context || '').trim(),
+        }))
+        .filter((w) => w.word)
+        .slice(0, 10)
+    : [];
+
+  if (simplifiedWords.length === 0) {
+    return { ok: false, code: 'EMPTY_WORDS', fallback: true };
+  }
+
+  return callAiAction('ENRICH_WORDS', {
+    words: simplifiedWords,
+    lang,
+    targetLang,
+    uiLang,
+  });
+}
+
+/**
  * Lightweight connectivity check for Settings -> "Test connection".
  */
 export async function testAiConnection(overrideConfig = null) {
