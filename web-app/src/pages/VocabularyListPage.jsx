@@ -21,14 +21,15 @@ import {
   Undo2,
 } from 'lucide-react';
 import AddWordModal from '../components/AddWordModal';
+import BackfillModal from '../components/BackfillModal';
 import ImportExportModal from '../components/ImportExportModal';
 import NuanceComparisonModal from '../components/NuanceComparisonModal';
 import NuanceQuizPractice from '../components/NuanceQuizPractice';
 import SynonymClustersView from '../components/SynonymClustersView';
 import WordTable from '../components/WordTable';
+import { getAiConfig } from '../utils/aiClient';
 import {
   addWord,
-  backfillPartOfSpeech,
   batchAddWords,
   cleanWordText,
   deleteWord,
@@ -49,6 +50,12 @@ import {
   getShowSentenceStructure,
   setShowSentenceStructure,
 } from '../utils/sentenceStructure';
+import {
+  BACKFILL_FIELDS,
+  computeMissingStats,
+  getMissingFields,
+  runBackfillWords,
+} from '../utils/wordBackfill';
 
 export default function VocabularyListPage({
   apiUrl,
@@ -72,7 +79,8 @@ export default function VocabularyListPage({
   const [actionError, setActionError] = useState('');
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
   const [pendingDelete, setPendingDelete] = useState(null);
-  const [backfillState, setBackfillState] = useState(null); // null | { running, done, total, updated, notice }
+  const [backfillState, setBackfillState] = useState(null);
+  const [backfillModalOpen, setBackfillModalOpen] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [importExportOpen, setImportExportOpen] = useState(false);
   const [addedNotice, setAddedNotice] = useState('');
@@ -82,6 +90,7 @@ export default function VocabularyListPage({
   const deleteTimerRef = useRef(null);
   const pendingDeleteRef = useRef(null);
   const addedNoticeTimerRef = useRef(null);
+  const backfillAbortRef = useRef(null);
 
   const translations = getTranslations(uiLang);
   const t = translations.list;
@@ -191,13 +200,18 @@ export default function VocabularyListPage({
     return l === 'english' || l === 'en';
   }, [currentLang]);
 
-  const missingPosCount = useMemo(
+  const missingStats = useMemo(
     () =>
       isEnglishSheet
-        ? words.filter((w) => !String(w.partOfSpeech || '').trim()).length
-        : 0,
+        ? computeMissingStats(words, BACKFILL_FIELDS)
+        : { totalIncomplete: 0, meaning: 0, partOfSpeech: 0, phonetic: 0, context: 0 },
     [words, isEnglishSheet]
   );
+
+  const aiMode = useMemo(() => {
+    void backfillModalOpen;
+    return getAiConfig().mode;
+  }, [backfillModalOpen]);
 
   const filteredWords = useMemo(() => {
     const q = deferredSearchQuery.trim().toLowerCase();
@@ -273,81 +287,138 @@ export default function VocabularyListPage({
     });
   }, [words, deferredSearchQuery, filterMode, posFilter, sortBy, leechWordIds]);
 
-  const handleBackfillPos = useCallback(async () => {
-    if (!apiUrl || !isEnglishSheet || backfillState?.running) return;
-    setActionError('');
-    const totalMissing = wordsRef.current.filter(
-      (w) => !String(w.partOfSpeech || '').trim()
-    ).length;
-    if (totalMissing === 0) return;
-
-    let checkedTotal = 0;
-    let updatedTotal = 0;
-    const skipIds = [];
-    setBackfillState({
-      running: true,
-      done: 0,
-      total: totalMissing,
-      updated: 0,
-      notice: '',
-    });
-
-    try {
-      while (true) {
-        const res = await backfillPartOfSpeech({
-          lang: currentLang,
-          limit: 20,
-          skipIds,
-        });
-
-        const batchUpdated = Array.isArray(res.updatedItems)
-          ? res.updatedItems
-          : [];
-        if (batchUpdated.length > 0) {
-          const posById = new Map(
-            batchUpdated.map((entry) => [entry.id, entry.partOfSpeech])
-          );
-          setWords((prev) =>
-            prev.map((item) =>
-              posById.has(item.id)
-                ? { ...item, partOfSpeech: posById.get(item.id) }
-                : item
-            )
-          );
-        }
-
-        if (Array.isArray(res.skippedIds)) {
-          skipIds.push(...res.skippedIds);
-        }
-
-        checkedTotal += Number(res.checkedCount) || 0;
-        updatedTotal += Number(res.updatedCount) || 0;
-
-        setBackfillState({
-          running: (Number(res.remainingCount) || 0) > 0 && (Number(res.checkedCount) || 0) > 0,
-          done: Math.min(totalMissing, checkedTotal),
-          total: totalMissing,
-          updated: updatedTotal,
-          notice: '',
-        });
-
-        if (!res.remainingCount || !res.checkedCount) {
-          break;
-        }
+  const handleStartBackfill = useCallback(
+    async (selectedFields) => {
+      if (
+        !hasBackend ||
+        !isEnglishSheet ||
+        backfillState?.running ||
+        backfillAbortRef.current ||
+        !selectedFields?.length
+      ) {
+        return;
       }
 
+      const total = wordsRef.current.filter(
+        (w) => getMissingFields(w, selectedFields).length > 0
+      ).length;
+      if (total === 0) return;
+
+      setActionError('');
+      const controller = new AbortController();
+      backfillAbortRef.current = controller;
+
       setBackfillState({
-        running: false,
-        done: checkedTotal,
-        total: totalMissing,
-        updated: updatedTotal,
-        notice: t.backfillPosDone(updatedTotal, checkedTotal),
+        running: true,
+        stopping: false,
+        done: 0,
+        total,
+        updated: 0,
+        checked: 0,
+        fieldCounts: { meaning: 0, partOfSpeech: 0, phonetic: 0, context: 0 },
+        usedAi: false,
+        aborted: false,
+        notice: '',
+        error: '',
+        doneRun: false,
       });
-    } catch (err) {
-      setBackfillState(null);
-      setActionError(t.backfillPosErr(err.message));
-    }
-  }, [apiUrl, isEnglishSheet, backfillState?.running, currentLang, t]);
+
+      try {
+        const res = await runBackfillWords({
+          words: wordsRef.current,
+          fields: selectedFields,
+          lang: currentLang,
+          targetLang: 'vi',
+          uiLang,
+          batchSize: 8,
+          hasGasUrl: Boolean(apiUrl),
+          signal: controller.signal,
+          onBatchComplete: ({
+            updatedItems,
+            done,
+            total: batchTotal,
+            checkedCount,
+            updatedCount,
+            fieldCounts,
+            usedAi,
+          }) => {
+            if (Array.isArray(updatedItems) && updatedItems.length > 0) {
+              const patchById = new Map(
+                updatedItems.map((entry) => [entry.id, entry])
+              );
+              setWords((prev) =>
+                prev.map((item) => {
+                  const patch = patchById.get(item.id);
+                  return patch ? { ...item, ...patch } : item;
+                })
+              );
+            }
+
+            setBackfillState((prev) => ({
+              ...(prev || {}),
+              running: true,
+              done: Number(done) || 0,
+              total: Number(batchTotal) || total,
+              checked: Number(checkedCount) || 0,
+              updated: Number(updatedCount) || 0,
+              fieldCounts: fieldCounts || {
+                meaning: 0,
+                partOfSpeech: 0,
+                phonetic: 0,
+                context: 0,
+              },
+              usedAi: Boolean(usedAi),
+            }));
+          },
+        });
+
+        const summaryText = res.aborted
+          ? t.backfillSummaryStopped(res.updatedCount, res.checkedCount)
+          : res.updatedCount > 0
+            ? t.backfillSummaryDone(res.updatedCount, res.checkedCount)
+            : t.backfillSummaryNone(res.checkedCount);
+
+        setBackfillState({
+          running: false,
+          stopping: false,
+          done: res.checkedCount,
+          total,
+          updated: res.updatedCount,
+          checked: res.checkedCount,
+          fieldCounts: res.fieldCounts || {
+            meaning: 0,
+            partOfSpeech: 0,
+            phonetic: 0,
+            context: 0,
+          },
+          usedAi: Boolean(res.usedAi),
+          aborted: Boolean(res.aborted),
+          notice: summaryText,
+          error: '',
+          doneRun: true,
+        });
+      } catch (err) {
+        const msg = t.backfillErr(err?.message || 'Unknown error');
+        setBackfillState((prev) => ({
+          ...(prev || {}),
+          running: false,
+          stopping: false,
+          error: msg,
+          doneRun: false,
+        }));
+        setActionError(msg);
+      } finally {
+        backfillAbortRef.current = null;
+      }
+    },
+    [hasBackend, isEnglishSheet, backfillState?.running, currentLang, uiLang, apiUrl, t]
+  );
+
+  const handleStopBackfill = useCallback(() => {
+    if (!backfillAbortRef.current) return;
+    backfillAbortRef.current.abort();
+    setBackfillState((prev) => (prev ? { ...prev, stopping: true } : prev));
+  }, []);
 
   const handleSaveEdit = useCallback(
     async ({ id, word, phonetic, partOfSpeech, meaning, context }) => {
@@ -419,7 +490,7 @@ export default function VocabularyListPage({
   useEffect(() => {
     if (!hasBackend) return;
     const onKeyDown = (e) => {
-      if (addModalOpen || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (addModalOpen || backfillModalOpen || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key.toLowerCase() !== 'n') return;
       const tag = e.target?.tagName?.toLowerCase();
       if (
@@ -435,7 +506,7 @@ export default function VocabularyListPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasBackend, addModalOpen]);
+  }, [hasBackend, addModalOpen, backfillModalOpen]);
 
   // Warn before closing tab if a 5.5s delete undo window is still pending
   useEffect(() => {
@@ -467,6 +538,10 @@ export default function VocabularyListPage({
       if (addedNoticeTimerRef.current !== null) {
         clearTimeout(addedNoticeTimerRef.current);
         addedNoticeTimerRef.current = null;
+      }
+      if (backfillAbortRef.current) {
+        backfillAbortRef.current.abort();
+        backfillAbortRef.current = null;
       }
       flushDeleteForExit();
     };
@@ -658,22 +733,22 @@ export default function VocabularyListPage({
             </>
           )}
 
-          {isEnglishSheet && apiUrl && (missingPosCount > 0 || backfillState?.running) && (
+          {hasBackend && isEnglishSheet && (missingStats.totalIncomplete > 0 || backfillState?.running) && (
             <button
               type="button"
-              onClick={handleBackfillPos}
-              disabled={loading || backfillState?.running}
+              onClick={() => setBackfillModalOpen(true)}
+              disabled={loading && !backfillState?.running}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50/80 px-3 py-2 text-xs font-semibold text-blue-800 shadow-2xs transition-colors hover:bg-blue-100/80 focus-visible:outline-2 focus-visible:outline-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {backfillState?.running ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  <span>{t.backfillPosRunning(backfillState.done, backfillState.total)}</span>
+                  <span>{t.backfillRunning(backfillState.done, backfillState.total)}</span>
                 </>
               ) : (
                 <>
                   <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{t.backfillPosBtn(missingPosCount)}</span>
+                  <span>{t.backfillBtn(missingStats.totalIncomplete)}</span>
                 </>
               )}
             </button>
@@ -717,7 +792,7 @@ export default function VocabularyListPage({
         </div>
       )}
 
-      {backfillState?.notice && !backfillState.running && (
+      {!backfillModalOpen && backfillState?.notice && !backfillState.running && (
         <div
           role="status"
           aria-live="polite"
@@ -986,6 +1061,18 @@ export default function VocabularyListPage({
         onClose={() => setAddModalOpen(false)}
         onSubmit={handleAddWord}
         existingWords={words}
+        t={t}
+      />
+
+      <BackfillModal
+        open={backfillModalOpen}
+        onClose={() => setBackfillModalOpen(false)}
+        words={words}
+        missingStats={missingStats}
+        aiMode={aiMode}
+        backfillState={backfillState}
+        onStart={handleStartBackfill}
+        onStop={handleStopBackfill}
         t={t}
       />
 

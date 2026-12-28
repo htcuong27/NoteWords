@@ -264,6 +264,48 @@ export const I18N = {
           ? `Đã cập nhật từ loại cho ${updated}/${checked} từ tiếng Anh.`
           : `Đã kiểm tra ${checked} từ nhưng chưa tìm thêm được từ loại tự động (bạn có thể sửa tay).`,
       backfillPosErr: (m) => `Lỗi bổ sung từ loại: ${m}`,
+      backfillBtn: (n) => `Bổ sung dữ liệu (${n})`,
+      backfillRunning: (done, total) => `Đang bổ sung (${done}/${total})…`,
+      backfillModalTitle: 'Bổ sung dữ liệu từ vựng',
+      backfillModalSubtitle: 'Chỉ điền vào các ô còn trống, không bao giờ ghi đè dữ liệu hiện có.',
+      backfillFieldMeaning: 'Nghĩa tiếng Việt',
+      backfillFieldPos: 'Từ loại (POS)',
+      backfillFieldPhonetic: 'Phiên âm IPA',
+      backfillFieldContext: 'Câu ví dụ / ngữ cảnh',
+      backfillFieldMeaningDesc: 'Dịch nghĩa ngắn gọn EN → VI cho từ chưa có nghĩa.',
+      backfillFieldPosDesc: 'Tự gắn nhãn n, v, adj, adv… theo từ điển.',
+      backfillFieldPhoneticDesc: 'Thêm phiên âm IPA để luyện phát âm & trọng âm.',
+      backfillFieldContextDesc: 'Bổ sung câu ví dụ tự nhiên chứa từ vựng.',
+      backfillMissingCount: (n) => `Thiếu ${n}`,
+      backfillAllComplete: 'Tất cả từ vựng đều đã đầy đủ dữ liệu.',
+      backfillSourceAi: 'AI + Từ điển',
+      backfillSourceFree: 'Từ điển miễn phí (0 đồng)',
+      backfillUsedFreeNote: 'Đã dùng nguồn từ điển miễn phí (0 đồng) cho lượt bổ sung này.',
+      backfillStartBtn: (n) => `Bắt đầu bổ sung (${n} từ)`,
+      backfillStopBtn: 'Dừng lại',
+      backfillStopping: 'Đang dừng…',
+      backfillCloseBtn: 'Đóng',
+      backfillCloseAria: 'Đóng hộp thoại bổ sung dữ liệu',
+      backfillRerunBtn: 'Chạy lại phần còn thiếu',
+      backfillProgressLabel: (done, total) => `Đang xử lý ${done}/${total} từ…`,
+      backfillSummaryDone: (updated, checked) =>
+        `Đã bổ sung dữ liệu cho ${updated}/${checked} từ.`,
+      backfillSummaryStopped: (updated, checked) =>
+        `Đã dừng. Đã bổ sung dữ liệu cho ${updated}/${checked} từ đã kiểm tra.`,
+      backfillSummaryNone: (checked) =>
+        `Đã kiểm tra ${checked} từ nhưng chưa tìm thêm được dữ liệu tự động.`,
+      backfillErr: (m) => `Lỗi bổ sung dữ liệu: ${m}`,
+      backfillFieldChip: (field, count) => {
+        const labels = {
+          meaning: 'nghĩa',
+          partOfSpeech: 'từ loại',
+          phonetic: 'IPA',
+          context: 'ví dụ',
+        };
+        return `+${count} ${labels[field] || field}`;
+      },
+      backfillSelectAtLeastOne: 'Vui lòng chọn ít nhất 1 trường dữ liệu để bổ sung.',
+      backfillSelectedWordsHint: (n) => `Sẽ xử lý ${n} từ còn thiếu ít nhất 1 trường đã chọn.`,
       structureToggleLabel: 'Màu cấu trúc câu',
       addWordBtn: 'Thêm từ',
       addWordShortcutTitle: 'Thêm từ mới (Phím tắt: N)',
@@ -903,6 +945,49 @@ export const I18N = {
           ? `Updated part of speech for ${updated}/${checked} English words.`
           : `Checked ${checked} words — no additional automatic POS tags found (you can edit them manually).`,
       backfillPosErr: (m) => `Failed to backfill POS: ${m}`,
+      backfillBtn: (n) => `Auto-fill (${n})`,
+      backfillRunning: (done, total) => `Auto-filling (${done}/${total})…`,
+      backfillModalTitle: 'Auto-fill missing word data',
+      backfillModalSubtitle: 'Only fills empty fields — never overwrites your existing data.',
+      backfillFieldMeaning: 'Vietnamese meaning',
+      backfillFieldPos: 'Part of speech (POS)',
+      backfillFieldPhonetic: 'IPA phonetic',
+      backfillFieldContext: 'Example sentence',
+      backfillFieldMeaningDesc: 'Add concise EN → VI meanings for blank entries.',
+      backfillFieldPosDesc: 'Tag n, v, adj, adv… from dictionary data.',
+      backfillFieldPhoneticDesc: 'Fill IPA transcription for pronunciation & stress.',
+      backfillFieldContextDesc: 'Add a natural example sentence using the word.',
+      backfillMissingCount: (n) => `${n} missing`,
+      backfillAllComplete: 'All words already have complete data.',
+      backfillSourceAi: 'AI + Dictionary',
+      backfillSourceFree: 'Free dictionary (zero cost)',
+      backfillUsedFreeNote: 'Used free dictionary sources (zero cost) for this run.',
+      backfillStartBtn: (n) => `Start auto-fill (${n} words)`,
+      backfillStopBtn: 'Stop',
+      backfillStopping: 'Stopping…',
+      backfillCloseBtn: 'Close',
+      backfillCloseAria: 'Close auto-fill dialog',
+      backfillRerunBtn: 'Run remaining',
+      backfillProgressLabel: (done, total) => `Processing ${done}/${total} words…`,
+      backfillSummaryDone: (updated, checked) =>
+        `Updated missing fields for ${updated}/${checked} words.`,
+      backfillSummaryStopped: (updated, checked) =>
+        `Stopped. Updated ${updated}/${checked} checked words.`,
+      backfillSummaryNone: (checked) =>
+        `Checked ${checked} words — no additional data found automatically.`,
+      backfillErr: (m) => `Auto-fill failed: ${m}`,
+      backfillFieldChip: (field, count) => {
+        const labels = {
+          meaning: count === 1 ? 'meaning' : 'meanings',
+          partOfSpeech: 'POS',
+          phonetic: 'IPA',
+          context: count === 1 ? 'example' : 'examples',
+        };
+        return `+${count} ${labels[field] || field}`;
+      },
+      backfillSelectAtLeastOne: 'Select at least one field to auto-fill.',
+      backfillSelectedWordsHint: (n) =>
+        `${n} word(s) missing at least one selected field will be processed.`,
       structureToggleLabel: 'Sentence colors',
       addWordBtn: 'Add word',
       addWordShortcutTitle: 'Add a new word (Shortcut: N)',
